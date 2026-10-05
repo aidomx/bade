@@ -1,0 +1,62 @@
+#include <bade.h>
+
+/* Forward declarations for module initializers */
+extern InterpreterResult stdOsInit(Node *node, int id, RuntimeEnv *env, Error *error);
+extern InterpreterResult stdIoInit(Node *node, int id, RuntimeEnv *env, Error *error);
+extern InterpreterResult stdStringInit(Node *node, int id, RuntimeEnv *env, Error *error);
+extern InterpreterResult stdJsonInit(Node *node, int id, RuntimeEnv *env, Error *error);
+extern InterpreterResult stdThreadInit(Node *node, int id, RuntimeEnv *env, Error *error);
+extern InterpreterResult stdHttpInit(Node *node, int id, RuntimeEnv *env, Error *error);
+extern InterpreterResult stdCryptoInit(Node *node, int id, RuntimeEnv *env, Error *error);
+extern InterpreterResult stdDatetimeInit(Node *node, int id, RuntimeEnv *env, Error *error);
+extern InterpreterResult stdNetInit(Node *node, int id, RuntimeEnv *env, Error *error);
+extern InterpreterResult stdRegexInit(Node *node, int id, RuntimeEnv *env, Error *error);
+extern InterpreterResult stdFsbaseInit(Node *node, int id, RuntimeEnv *env, Error *error);
+extern InterpreterResult stdSpecInit(Node *node, int id, RuntimeEnv *env, Error *error);
+
+/* Module registry */
+typedef struct {
+  const char *name;
+  InterpreterResult (*init)(Node *node, int id, RuntimeEnv *env, Error *error);
+} StdModuleEntry;
+
+static StdModuleEntry stdlib_modules[] = {{"os", stdOsInit},
+                                          {"io", stdIoInit},
+                                          {"stdstring", stdStringInit},
+                                          {"json", stdJsonInit},
+                                          {"thread", stdThreadInit},
+                                          {"http", stdHttpInit},
+                                          {"net", stdNetInit},
+                                          {"crypto", stdCryptoInit},
+                                          {"datetime", stdDatetimeInit},
+                                          {"regex", stdRegexInit},
+                                          {"fsbase", stdFsbaseInit},
+                                          {"spec", stdSpecInit},
+                                          {NULL, NULL}};
+
+/* Initialize stdlib — do NOT register modules as globals.
+ * Modules (math, os, json, etc.) are only available via import.
+ * This function is kept for module loading, not global registration. */
+void stdlibInit(RuntimeEnv *env) {
+  if (!env) return;
+  /* Register async status constants */
+  semSet(env, "AWAIT", valueString("AWAIT"));
+  semSet(env, "SUCCESS", valueString("SUCCESS"));
+  semSet(env, "ERROR", valueString("ERROR"));
+}
+
+/* Get a standard module by name */
+bool stdlibGetModule(const char *name, RuntimeValue *out) {
+  if (!name) return false;
+
+  for (int i = 0; stdlib_modules[i].name != NULL; i++) {
+    if (strcmp(stdlib_modules[i].name, name) == 0) {
+      InterpreterResult result = stdlib_modules[i].init(NULL, -1, NULL, NULL);
+      if (result.flow == FLOW_NORMAL && out) {
+        *out = result.value;
+        return true;
+      }
+    }
+  }
+  return false;
+}
