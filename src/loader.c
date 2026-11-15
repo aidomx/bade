@@ -19,68 +19,97 @@ static char extractedGlobalDir[1024] = {0};
 static char extractedLocalDir[1024] = {0};
 
 /*
- * The embedded system archive is produced by rbot (Buildfile: embedded).
- * rbot generates build/embedded.h with generic per-entry macros — for an
- * entry named `modules` these are EMBED_MODULES_ARCHIVE_NAME, _EXTRACT_DIR,
- * _SYMBOL, _SYMBOL_END. rupa's loader consumes the `modules` entry; the
- * weak externs below are the fallback layout used when the generated header
- * is unavailable (e.g. plain `make` without rbot).
+ * The embedded system archive is produced by satria (Buildfile.ws:
+ * bade.embedded.modules). Satria generates embedded.h — struct Embedded +
+ * getEmbed(key) — as the single API for every asset type: no linker
+ * tricks, no per-entry macro plumbing, and the size comes from the data
+ * itself (design/embedded.md). Rupa's loader consumes the `modules` entry
+ * (key default = entry name). Without satria (plain make/CMake) the
+ * header is absent and the loader simply skips the embedded archive — the
+ * on-disk local/global archives (./modules, ~/.rupa) keep working.
  */
-#if __has_include("build/embedded.h")
-#include "build/embedded.h"
-extern const unsigned char EMBED_MODULES_SYMBOL[];
-extern const unsigned char EMBED_MODULES_SYMBOL_END[];
-#define RUPA_EMBEDDED_START EMBED_MODULES_SYMBOL
-#define RUPA_EMBEDDED_END EMBED_MODULES_SYMBOL_END
-#define RUPA_EMBEDDED_ARCHIVE_NAME EMBED_MODULES_ARCHIVE_NAME
-#define RUPA_EMBEDDED_EXTRACT_DIR EMBED_MODULES_EXTRACT_DIR
+#if __has_include(<embedded.h>)
+#include <embedded.h>
+#define RUPA_HAS_EMBEDDED 1
 #else
-#define RUPA_EMBEDDED_ARCHIVE_NAME "rupa_modules.tar.gz"
-#define RUPA_EMBEDDED_EXTRACT_DIR "/tmp/rupa-system"
-extern const unsigned char _binary_modules_rupa_modules_tar_gz_start[] __attribute__((weak));
-extern const unsigned char _binary_modules_rupa_modules_tar_gz_end[] __attribute__((weak));
-#define RUPA_EMBEDDED_START _binary_modules_rupa_modules_tar_gz_start
-#define RUPA_EMBEDDED_END _binary_modules_rupa_modules_tar_gz_end
+#define RUPA_HAS_EMBEDDED 0
 #endif
+
+/**
+ * The `modules` entry produced by satria codegen; NULL bila tidak
+ * di-embed (build tanpa satria) atau arsip kosong. Pemanggil wajib
+ * null-check (design/embedded.md).
+ */
+static const Embedded *modulesEntry(void) {
+#if RUPA_HAS_EMBEDDED
+  return getEmbed("modules"); /* key default = nama entri */
+#else
+  return NULL;
+#endif
+}
 
 /**
  * Get the extraction path for the embedded system archive.
  */
 static char *getSystemExtractDir(void) {
   static char dir[1024];
-  /* Configured by the build (Buildfile: embedded.extract), e.g. /tmp/rupa-system */
-  const char *custom = RUPA_EMBEDDED_EXTRACT_DIR;
+  /* Configured by the build (Buildfile.ws: bademod.extract), e.g. /tmp/rupa-system */
+  const Embedded *e = modulesEntry();
+  const char *custom = e ? e->extract : "";
   const char *env = getenv("RUPA_EXTRACT_DIR");
   snprintf(dir, sizeof(dir), "%s", (env && *env) ? env : ((custom && *custom) ? custom : ""));
   if (dir[0] == '\0') snprintf(dir, sizeof(dir), "/tmp/rupa-system");
   return dir;
 }
 
+/*
+ * Kandidat ekstensi arsip module — daftar yang SAMA dengan manager
+ * (bade/manager/install.c ARCHIVE_EXTS) supaya `bade list` dan resolusi
+ * `import ... from rupa` tidak pernah memberi jawaban berbeda.
+ *
+ * Build workspace menghasilkan arsip TAR polos (Buildfile:
+ * mod.archive.with = tar -> modules/rupa_modules.tar); hardcode `.tar.gz`
+ * yang dulu ada di sini membuat arsip proyek tak pernah cocok, ekstraksi
+ * batal, cache stdlib kosong, dan import gagal dengan
+ * "Stdlib package or namespace 'math' not found in 'rupa'".
+ */
+static const char *const ARCHIVE_EXTS[] = {
+    ".tar.gz", ".tgz", ".tar", ".tar.xz", ".tar.bz2", ".txz", NULL};
+
+/* BASENAME tanpa ekstensi + ARCHIVE_EXTS -> path pertama yang ada di disk
+ * (malloc, caller-free); NULL bila tidak ada arsip sama sekali. */
+static char *findArchiveByExt(const char *base) {
+  struct stat st;
+  for (int i = 0; ARCHIVE_EXTS[i]; i++) {
+    char cand[1024];
+    snprintf(cand, sizeof(cand), "%s%s", base, ARCHIVE_EXTS[i]);
+    if (stat(cand, &st) != 0) continue;
+    char *found = malloc(strlen(cand) + 1);
+    if (!found) return NULL;
+    strcpy(found, cand);
+    return found;
+  }
+  return NULL;
+}
+
 /**
- * Get the path to ~/.rupa/rupa_modules.tar.gz (global archive)
- * Caller must free() the returned string.
+ * Get the path to ~/.rupa/rupa_modules<ext> (global archive)
+ * Caller must free() the returned string. NULL bila arsip tidak ada.
  */
 char *getGlobalArchive(void) {
   const char *home = getenv("HOME");
-  if (!home) return NULL;
+  if (!home || !*home) return NULL;
 
-  size_t len = strlen(home) + strlen("/.rupa/rupa_modules.tar.gz") + 1;
-  char *path = malloc(len);
-  if (!path) return NULL;
-  snprintf(path, len, "%s/.rupa/rupa_modules.tar.gz", home);
-  return path;
+  char base[1024];
+  snprintf(base, sizeof(base), "%s/.rupa/rupa_modules", home);
+  return findArchiveByExt(base);
 }
 
 /**
- * Get the path to ./modules/rupa_modules.tar.gz (local archive)
- * Caller must free() the returned string.
+ * Get the path to ./modules/rupa_modules<ext> (local archive)
+ * Caller must free() the returned string. NULL bila arsip tidak ada.
  */
-static char *getLocalArchive(void) {
-  char *path = malloc(1024);
-  if (!path) return NULL;
-  snprintf(path, 1024, "modules/rupa_modules.tar.gz");
-  return path;
-}
+static char *getLocalArchive(void) { return findArchiveByExt("modules/rupa_modules"); }
 
 /**
  * Get the temp extraction directory for global archive.
@@ -158,18 +187,16 @@ static int extractArchive(const char *archivePath, const char *extractDir);
  * Extract the archive embedded in the executable.
  */
 static int extractEmbeddedArchive(const char *extractDir) {
-  const unsigned char *embStart = RUPA_EMBEDDED_START;
-  const unsigned char *embEnd = RUPA_EMBEDDED_END;
-  if (!embStart || !embEnd || embEnd <= embStart) return -1;
+  const Embedded *e = modulesEntry();
+  if (!e || !e->data || !e->size) return -1;
 
   char archivePath[1024];
-  snprintf(archivePath, sizeof(archivePath), "%s/%s", extractDir, RUPA_EMBEDDED_ARCHIVE_NAME);
+  snprintf(archivePath, sizeof(archivePath), "%s/%s", extractDir, e->name);
   mkdirp(extractDir, 0755);
 
   FILE *archive = fopen(archivePath, "wb");
   if (!archive) return -1;
-  size_t size = (size_t)(embEnd - embStart);
-  bool written = fwrite(embStart, 1, size, archive) == size;
+  bool written = fwrite(e->data, 1, e->size, archive) == e->size;
   fclose(archive);
   if (!written) return -1;
 
@@ -301,8 +328,8 @@ static void scanDir(const char *dirpath, int priority) {
  * Called once at startup.
  *
  * Priority (highest first):
- * 1. Project archive: ./modules/rupa_modules.tar.gz -> /tmp/rupa-local/
- * 2. User archive: ~/.rupa/rupa_modules.tar.gz -> /tmp/rupa-global/
+ * 1. Project archive: ./modules/rupa_modules<ext> -> /tmp/rupa-local/
+ * 2. User archive: ~/.rupa/rupa_modules<ext> -> /tmp/rupa-global/
  * 3. Embedded system archive -> /tmp/rupa-system/extracted/
  *
  * stdlib is only a development fixture and is never scanned at runtime.
