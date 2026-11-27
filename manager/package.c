@@ -89,8 +89,21 @@ int listArchive(const char *archivePath, const char *label) {
   char cmd[BADE_MAX_CMD_LENGTH];
   snprintf(extractDir, sizeof(extractDir), "/tmp/bade-list-%ld", (long)getpid());
 
-  snprintf(cmd, sizeof(cmd), "rm -rf \"%s\" && mkdir -p \"%s\" && tar xzf \"%s\" -C \"%s\" 2>/dev/null",
-           extractDir, extractDir, archivePath, extractDir);
+  /* Flag tar sesuai kompresi arsip (xzf gzip, xJf xz, xjf bzip2, xf tar
+     murni) — ekstensi kini fleksibel (modules/rupa_modules.tar bisa murni
+     tar tanpa gzip). */
+  const char *flags = "xf";
+  size_t alen = strlen(archivePath);
+  if (alen >= 3 && (strcmp(archivePath + alen - 3, ".gz") == 0 ||
+                    strcmp(archivePath + alen - 4, ".tgz") == 0))
+    flags = "xzf";
+  else if (alen >= 3 && strcmp(archivePath + alen - 3, ".xz") == 0)
+    flags = "xJf";
+  else if (alen >= 4 && strcmp(archivePath + alen - 4, ".bz2") == 0)
+    flags = "xjf";
+
+  snprintf(cmd, sizeof(cmd), "rm -rf \"%s\" && mkdir -p \"%s\" && tar %s \"%s\" -C \"%s\" 2>/dev/null",
+           extractDir, extractDir, flags, archivePath, extractDir);
   if (system(cmd) != 0) {
     fprintf(stderr, "Error: failed to read archive '%s'.\n", archivePath);
     snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", extractDir);

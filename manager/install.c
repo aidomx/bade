@@ -5,7 +5,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define LOCAL_ARCHIVE "modules/rupa_modules.tar.gz"
+#define LOCAL_ARCHIVE "modules/rupa_modules"
+#define GLOBAL_ARCHIVE "~/.rupa/rupa_modules"
 #define MAX_TMPDIR_LENGTH 4096
 #define MAX_PKGDIR_LENGTH 4096
 #define MAX_CMD_LENGTH 16384
@@ -14,15 +15,57 @@
 extern bool pathExists(const char *path);
 extern int listArchive(const char *archivePath, const char *label);
 
-static char *getGlobalArchive(void) {
-  const char *home = getenv("HOME");
-  if (!home || !*home) return NULL;
+/*
+ * Deteksi arsip module multi-ekstensi (LOCAL_ARCHIVE/GLOBAL_ARCHIVE adalah
+ * BASENAME tanpa akhiran): kandidat diurut dari yang paling umum.
+ * Ditemukan pertama -> ditulis ke out (malloc, caller-free). NULL bila
+ * tidak ada yang ada.
+ */
+static const char *const ARCHIVE_EXTS[] = {
+    ".tar.gz", ".tgz", ".tar", ".tar.xz", ".tar.bz2", ".txz", NULL};
 
-  size_t len = strlen(home) + strlen("/.rupa/rupa_modules.tar.gz") + 1;
-  char *path = malloc(len);
-  if (!path) return NULL;
-  snprintf(path, len, "%s/.rupa/rupa_modules.tar.gz", home);
-  return path;
+static char *findArchive(const char *base) {
+  if (strncmp(base, "~/", 2) == 0) {
+    const char *home = getenv("HOME");
+    if (!home || !*home) return NULL;
+    static char homeBase[MAX_TMPDIR_LENGTH];
+    snprintf(homeBase, sizeof(homeBase), "%s/%s", home, base + 2);
+    base = homeBase;
+  }
+  for (int i = 0; ARCHIVE_EXTS[i]; i++) {
+    char cand[MAX_TMPDIR_LENGTH];
+    snprintf(cand, sizeof(cand), "%s%s", base, ARCHIVE_EXTS[i]);
+    if (pathExists(cand)) {
+      char *found = malloc(strlen(cand) + 1);
+      if (!found) return NULL;
+      strcpy(found, cand);
+      return found;
+    }
+  }
+  return NULL;
+}
+
+/* Flag ekstrak sesuai kompresi: xzf gzip (.gz/.tgz), xJf xz, xjf bzip2,
+   xf tar murni. Untuk tulis ulang, arsip baru mengikuti ekstensi arsip
+   yang dipilih (archiveWriteFlags). */
+static const char *archiveReadFlags(const char *path) {
+  size_t l = strlen(path);
+  const char *p3 = l >= 3 ? path + l - 3 : "";
+  const char *p4 = l >= 4 ? path + l - 4 : "";
+  if (strcmp(p3, ".gz") == 0 || strcmp(p4, ".tgz") == 0) return "xzf";
+  if (strcmp(p3, ".xz") == 0 || strcmp(p4, ".txz") == 0) return "xJf";
+  if (strcmp(p4, ".bz2") == 0) return "xjf";
+  return "xf";
+}
+
+static const char *archiveWriteFlags(const char *path) {
+  size_t l = strlen(path);
+  const char *p3 = l >= 3 ? path + l - 3 : "";
+  const char *p4 = l >= 4 ? path + l - 4 : "";
+  if (strcmp(p3, ".gz") == 0 || strcmp(p4, ".tgz") == 0) return "czf";
+  if (strcmp(p3, ".xz") == 0 || strcmp(p4, ".txz") == 0) return "cJf";
+  if (strcmp(p4, ".bz2") == 0) return "cjf";
+  return "cf";
 }
 
 static void showUsage(void) {
@@ -33,21 +76,22 @@ static void showUsage(void) {
   fprintf(stderr, "  bade update [-g] <name> <path> [version]\n");
   fprintf(stderr, "  bade remove | delete [-g] <name>\n");
   fprintf(stderr, "  bade list [-g]\n\n");
-  fprintf(stderr, "Archives:\n");
-  fprintf(stderr, "  Local:  ./%s\n", LOCAL_ARCHIVE);
-  fprintf(stderr, "  Global: ~/.rupa/rupa_modules.tar.gz\n");
+  fprintf(stderr, "Archives (ekstensi: tar.gz, tgz, tar, tar.xz, tar.bz2):\n");
+  fprintf(stderr, "  Local:  ./%s<ext>\n", LOCAL_ARCHIVE);
+  fprintf(stderr, "  Global: ~/.rupa/rupa_modules<ext>\n");
 }
 
 static int archiveExtract(const char *archivePath, const char *dir) {
   char cmd[MAX_CMD_LENGTH];
-  snprintf(cmd, sizeof(cmd), "mkdir -p \"%s\" && tar xzf \"%s\" -C \"%s\" 2>/dev/null",
-           dir, archivePath, dir);
+  snprintf(cmd, sizeof(cmd), "mkdir -p \"%s\" && tar %s \"%s\" -C \"%s\" 2>/dev/null",
+           dir, archiveReadFlags(archivePath), archivePath, dir);
   return system(cmd);
 }
 
 static int archiveWrite(const char *archivePath, const char *dir) {
   char cmd[MAX_CMD_LENGTH];
-  snprintf(cmd, sizeof(cmd), "tar czf \"%s\" -C \"%s\" .", archivePath, dir);
+  snprintf(cmd, sizeof(cmd), "tar %s \"%s\" -C \"%s\" .", archiveWriteFlags(archivePath),
+           archivePath, dir);
   return system(cmd);
 }
 
@@ -68,10 +112,13 @@ static int ensureArchiveParent(const char *archivePath) {
 
 static int archiveAdd(const char *packageName, const char *sourcePath,
                       bool global, const char *version) {
-  char *globalPath = global ? getGlobalArchive() : NULL;
-  const char *archivePath = global ? globalPath : LOCAL_ARCHIVE;
-  if (global && !archivePath) {
+  /* Resolusi arsip eksisting (multi-ekstensi); untuk add, bila tidak ada,
+     arsip baru dibuat dengan ekstensi default .tar.gz. */
+  char *archiveResolved = findArchive(global ? GLOBAL_ARCHIVE : LOCAL_ARCHIVE);
+  const char *archivePath = archiveResolved ? archiveResolved : (global ? GLOBAL_ARCHIVE : LOCAL_ARCHIVE);
+  if (global && strncmp(GLOBAL_ARCHIVE, "~/", 2) == 0 && !getenv("HOME")) {
     fprintf(stderr, "Error: HOME is not set.\n");
+    free(archiveResolved);
     return 1;
   }
 
@@ -80,7 +127,8 @@ static int archiveAdd(const char *packageName, const char *sourcePath,
   char versionFile[MAX_PKGDIR_LENGTH];
   char cmd[MAX_CMD_LENGTH];
   snprintf(tempDir, sizeof(tempDir), "/tmp/bade-add-%ld", (long)getpid());
-  snprintf(pkgDir, sizeof(pkgDir), "%s/%s", tempDir, packageName);
+  int n = snprintf(pkgDir, sizeof(pkgDir), "%s/%s", tempDir, packageName);
+  if (n < 0 || n >= (int)sizeof(pkgDir)) goto fail;
 
   snprintf(cmd, sizeof(cmd), "rm -rf \"%s\" && mkdir -p \"%s\"", tempDir, tempDir);
   if (system(cmd) != 0) goto fail;
@@ -93,7 +141,8 @@ static int archiveAdd(const char *packageName, const char *sourcePath,
     goto fail;
   }
 
-  snprintf(versionFile, sizeof(versionFile), "%s/.version", pkgDir);
+  int vn = snprintf(versionFile, sizeof(versionFile), "%s/.version", pkgDir);
+  if (vn < 0 || vn >= (int)sizeof(versionFile)) goto fail;
   FILE *fp = fopen(versionFile, "w");
   if (!fp) {
     fprintf(stderr, "Error: failed to write module version.\n");
@@ -111,26 +160,25 @@ static int archiveAdd(const char *packageName, const char *sourcePath,
          version && *version ? version : "1.0.0", global ? "global" : "local");
   snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", tempDir);
   system(cmd);
-  free(globalPath);
+  free(archiveResolved);
   return 0;
 
 fail:
   snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", tempDir);
   system(cmd);
-  free(globalPath);
+  free(archiveResolved);
   return 1;
 }
 
 static int archiveRemove(const char *packageName, bool global) {
-  char *globalPath = global ? getGlobalArchive() : NULL;
-  const char *archivePath = global ? globalPath : LOCAL_ARCHIVE;
-  if (global && !archivePath) {
+  char *archiveResolved = findArchive(global ? GLOBAL_ARCHIVE : LOCAL_ARCHIVE);
+  const char *archivePath = archiveResolved;
+  if (global && !archivePath && !getenv("HOME")) {
     fprintf(stderr, "Error: HOME is not set.\n");
     return 1;
   }
-  if (!pathExists(archivePath)) {
-    fprintf(stderr, "No archive found.\n");
-    free(globalPath);
+  if (!archivePath) {
+    fprintf(stderr, "No archive found (cari %s.tar[.gz|.xz|.bz2]\n", global ? "~/.rupa/rupa_modules" : "./modules/" );
     return 1;
   }
 
@@ -138,7 +186,8 @@ static int archiveRemove(const char *packageName, bool global) {
   char pkgDir[MAX_PKGDIR_LENGTH];
   char cmd[MAX_CMD_LENGTH];
   snprintf(tempDir, sizeof(tempDir), "/tmp/bade-rm-%ld", (long)getpid());
-  snprintf(pkgDir, sizeof(pkgDir), "%s/%s", tempDir, packageName);
+  int n = snprintf(pkgDir, sizeof(pkgDir), "%s/%s", tempDir, packageName);
+  if (n < 0 || n >= (int)sizeof(pkgDir)) goto fail;
 
   snprintf(cmd, sizeof(cmd), "rm -rf \"%s\" && mkdir -p \"%s\"", tempDir, tempDir);
   if (system(cmd) != 0 || archiveExtract(archivePath, tempDir) != 0) goto fail;
@@ -155,13 +204,13 @@ static int archiveRemove(const char *packageName, bool global) {
   printf("Module '%s' removed.\n", packageName);
   snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", tempDir);
   system(cmd);
-  free(globalPath);
+  free(archiveResolved);
   return 0;
 
 fail:
   snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", tempDir);
   system(cmd);
-  free(globalPath);
+  free(archiveResolved);
   return 1;
 }
 
@@ -194,16 +243,18 @@ int badeManage(const char *args[], int length) {
       fprintf(stderr, "Usage: bade list [-g]\n");
       return 1;
     }
-    char *globalPath = global ? getGlobalArchive() : NULL;
+    char *archivePath = findArchive(global ? GLOBAL_ARCHIVE : LOCAL_ARCHIVE);
+    char label[MAX_CMD_LENGTH];
+    snprintf(label, sizeof(label), "%s modules (%s)", global ? "Global" : "Local",
+             global ? "~/.rupa/rupa_modules<ext>" : "./modules/rupa_modules<ext>");
     int result;
-    if (global) {
-      result = globalPath
-                   ? listArchive(globalPath, "Global modules (~/.rupa/rupa_modules.tar.gz)")
-                   : 1;
+    if (!archivePath) {
+      printf("%s: No archive found.\n", label);
+      result = 0;
     } else {
-      result = listArchive(LOCAL_ARCHIVE, "Local modules (./modules/rupa_modules.tar.gz)");
+      result = listArchive(archivePath, label);
     }
-    free(globalPath);
+    free(archivePath);
     return result;
   }
 
