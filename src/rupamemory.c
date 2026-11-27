@@ -63,30 +63,6 @@ bool rupaMemorySizeOf(const char *type, int *outSize) {
   return false;
 }/* ==================== view type check handle ==================== */
 
-/* Nama tipe dari argumen sizeof: identifier/literal, bentuk ekspresi
- * `T[]` (NODE_SUBSCRIPT kosong di konteks ekspresi), atau NODE_ARRAY_TYPE. */
-static bool typeArgName(Node *node, int id, char *buffer, size_t capacity) {
-  if (!node || id < 0 || id >= node->length || !buffer || capacity == 0) return false;
-  AstNode *a = &node->ast[id];
-  if (a->type == NODE_IDENTIFIER) {
-    int written = snprintf(buffer, capacity, "%s", a->identifier.name);
-    return written > 0 && (size_t)written < capacity;
-  }
-  if (a->type == NODE_LITERAL_ID) {
-    int written = snprintf(buffer, capacity, "%s", a->string.value);
-    return written > 0 && (size_t)written < capacity;
-  }
-  if (a->type == NODE_SUBSCRIPT && a->subscript.index < 0) {
-    AstNode *base = &node->ast[a->subscript.posId];
-    const char *name = base->type == NODE_IDENTIFIER   ? base->identifier.name
-                       : base->type == NODE_LITERAL_ID ? base->string.value
-                                                       : NULL;
-    if (!name) return false;
-    int written = snprintf(buffer, capacity, "%s[]", name);
-    return written > 0 && (size_t)written < capacity;
-  }
-  return formatAstTypeName(node, id, buffer, capacity);
-}
 
 /* View type check handle VALUE_PTR — SEKARANG berbasis registry v3
  * (design/new_memory.txt C4: "view check jadi lookup; provenance sizeof

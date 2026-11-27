@@ -28,29 +28,6 @@ static void showUsage(void) {
   fprintf(stderr, "  Global: ~/.rupa/rupa_modules.tar.gz\n");
 }
 
-static const char *findDownloader(void) {
-  if (system("command -v curl >/dev/null 2>&1") == 0) return "curl";
-  if (system("command -v wget >/dev/null 2>&1") == 0) return "wget";
-  return NULL;
-}
-
-static int downloadFile(const char *url, const char *dest) {
-  const char *downloader = findDownloader();
-  if (!downloader) {
-    fprintf(stderr, "Error: curl or wget is required.\n");
-    return -1;
-  }
-
-  char cmd[MAX_CMD_LENGTH];
-  if (strcmp(downloader, "curl") == 0) {
-    snprintf(cmd, MAX_CMD_LENGTH, "curl -fsSL -o \"%s\" \"%s\"", dest, url);
-  } else {
-    snprintf(cmd, MAX_CMD_LENGTH, "wget -q -O \"%s\" \"%s\"", dest, url);
-  }
-
-  return system(cmd);
-}
-
 static int addLocalPackage(const char *packageName, const char *sourcePath, bool global,
                            const char *version) {
   const char *archivePath = global ? "~/.rupa/rupa_modules.tar.gz" : LOCAL_ARCHIVE;

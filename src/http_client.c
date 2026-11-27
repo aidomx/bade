@@ -6,6 +6,7 @@
 
 /* ==================== http.request(method, url, data) ==================== */
 InterpreterResult httpRequest(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)error;
   (void)env;
   if (argc < 2) return resultFlow(FLOW_ERROR, valueString("http.request() expects method and url"));
 

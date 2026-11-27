@@ -15,6 +15,7 @@ static InterpreterResult osError(Error *error, const char *code,
 /* ==================== os.exec(cmd) ==================== */
 static InterpreterResult osExec(int argc, RuntimeValue *argv, RuntimeEnv *env,
                                 Error *error) {
+  (void)env;
   if (argc < 1 || argv[0].type != VALUE_STRING)
     return osError(error, "TypeError", "os.exec() expects a string argument");
 
@@ -49,6 +50,9 @@ static InterpreterResult osExec(int argc, RuntimeValue *argv, RuntimeEnv *env,
 /* ==================== os.getcwd() ==================== */
 static InterpreterResult osGetcwd(int argc, RuntimeValue *argv, RuntimeEnv *env,
                                   Error *error) {
+  (void)argc;
+  (void)argv;
+  (void)env;
   char cwd[1024];
   if (getcwd(cwd, sizeof(cwd)) == NULL)
     return osError(error, "IOError", "failed to get current directory");
@@ -61,6 +65,10 @@ static InterpreterResult osGetcwd(int argc, RuntimeValue *argv, RuntimeEnv *env,
  * Keduanya null saat REPL (tidak ada file entry). */
 static InterpreterResult osScriptpath(int argc, RuntimeValue *argv,
                                       RuntimeEnv *env, Error *error) {
+  (void)argc;
+  (void)argv;
+  (void)env;
+  (void)error;
   const char *path = getMainScriptPath();
   if (!path)
     return resultNormal(valueNull());
@@ -69,6 +77,9 @@ static InterpreterResult osScriptpath(int argc, RuntimeValue *argv,
 
 static InterpreterResult osScriptdir(int argc, RuntimeValue *argv,
                                      RuntimeEnv *env, Error *error) {
+  (void)argc;
+  (void)argv;
+  (void)env;
   const char *path = getMainScriptPath();
   if (!path)
     return resultNormal(valueNull());
@@ -95,6 +106,8 @@ static InterpreterResult osScriptdir(int argc, RuntimeValue *argv,
 /* ==================== os.exit(code) ==================== */
 static InterpreterResult osExit(int argc, RuntimeValue *argv, RuntimeEnv *env,
                                 Error *error) {
+  (void)env;
+  (void)error;
   int code = 0;
   if (argc >= 1 && argv[0].type == VALUE_NUMBER)
     code = (int)argv[0].as.number;
@@ -105,6 +118,7 @@ static InterpreterResult osExit(int argc, RuntimeValue *argv, RuntimeEnv *env,
 /* ==================== os.getenv(key) ==================== */
 static InterpreterResult osGetenv(int argc, RuntimeValue *argv, RuntimeEnv *env,
                                   Error *error) {
+  (void)env;
   if (argc < 1 || argv[0].type != VALUE_STRING)
     return osError(error, "TypeError", "os.getenv() expects a string argument");
   const char *val = getenv(argv[0].as.string);
@@ -114,6 +128,7 @@ static InterpreterResult osGetenv(int argc, RuntimeValue *argv, RuntimeEnv *env,
 /* ==================== os.chdir(path) ==================== */
 static InterpreterResult osChdir(int argc, RuntimeValue *argv, RuntimeEnv *env,
                                  Error *error) {
+  (void)env;
   if (argc < 1 || argv[0].type != VALUE_STRING)
     return osError(error, "TypeError", "os.chdir() expects a string argument");
   if (chdir(argv[0].as.string) != 0)
@@ -124,6 +139,7 @@ static InterpreterResult osChdir(int argc, RuntimeValue *argv, RuntimeEnv *env,
 /* ==================== os.mkdir(path) ==================== */
 static InterpreterResult osMkdir(int argc, RuntimeValue *argv, RuntimeEnv *env,
                                  Error *error) {
+  (void)env;
   if (argc < 1 || argv[0].type != VALUE_STRING)
     return osError(error, "TypeError", "os.mkdir() expects a string argument");
   if (mkdir(argv[0].as.string, 0755) != 0)
@@ -134,6 +150,7 @@ static InterpreterResult osMkdir(int argc, RuntimeValue *argv, RuntimeEnv *env,
 /* ==================== os.remove(path) ==================== */
 static InterpreterResult osRemove(int argc, RuntimeValue *argv, RuntimeEnv *env,
                                   Error *error) {
+  (void)env;
   if (argc < 1 || argv[0].type != VALUE_STRING)
     return osError(error, "TypeError", "os.remove() expects a string argument");
   if (remove(argv[0].as.string) != 0)
@@ -144,6 +161,7 @@ static InterpreterResult osRemove(int argc, RuntimeValue *argv, RuntimeEnv *env,
 /* ==================== os.rename(old, new) ==================== */
 static InterpreterResult osRename(int argc, RuntimeValue *argv, RuntimeEnv *env,
                                   Error *error) {
+  (void)env;
   if (argc < 2 || argv[0].type != VALUE_STRING || argv[1].type != VALUE_STRING)
     return osError(error, "TypeError",
                    "os.rename() expects two string arguments");
@@ -155,6 +173,7 @@ static InterpreterResult osRename(int argc, RuntimeValue *argv, RuntimeEnv *env,
 /* ==================== os.listdir(path) ==================== */
 static InterpreterResult osListdir(int argc, RuntimeValue *argv,
                                    RuntimeEnv *env, Error *error) {
+  (void)env;
   const char *path = ".";
   if (argc >= 1 && argv[0].type == VALUE_STRING)
     path = argv[0].as.string;
@@ -184,6 +203,7 @@ static InterpreterResult osListdir(int argc, RuntimeValue *argv,
 /* ==================== os.path.exists(path) ==================== */
 static InterpreterResult osPathExists(int argc, RuntimeValue *argv,
                                       RuntimeEnv *env, Error *error) {
+  (void)env;
   if (argc < 1 || argv[0].type != VALUE_STRING)
     return osError(error, "TypeError", "os.path.exists() expects a string");
   struct stat st;
@@ -207,6 +227,7 @@ static RuntimeValue createPathObject(void) {
 /* ==================== os.info(optional key) ==================== */
 static InterpreterResult osInfo(int argc, RuntimeValue *argv, RuntimeEnv *env,
                                 Error *error) {
+  (void)env;
   struct utsname uts;
   if (uname(&uts) != 0)
     return osError(error, "IOError", "failed to get system info");
@@ -290,6 +311,10 @@ static void addEntry(struct RuntimeObjectEntry **head, const char *name,
 }
 
 InterpreterResult stdOsInit(Node *node, int id, RuntimeEnv *env, Error *error) {
+  (void)env;
+  (void)error;
+  (void)id;
+  (void)node;
   struct RuntimeObjectEntry *entries = NULL;
 
   addEntry(&entries, "exec", osExec, 1);

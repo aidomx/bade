@@ -291,6 +291,7 @@ static InterpreterResult rpxSource(int argc, RuntimeValue *argv,
  *   Selain itu → object handle {"@marker": name} untuk render(). */
 InterpreterResult rpxResourceAccess(int argc, RuntimeValue *argv,
                                     RuntimeEnv *env, Error *error) {
+  (void)error;
   (void)env;
   if (argc < 2 || argv[1].type != VALUE_STRING || !argv[1].as.string)
     return resultNormal(valueNull());

@@ -4,6 +4,7 @@
 /* Returns the type name of a value as a string */
 
 static InterpreterResult builtinType(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)error;
   (void)env;
   if (argc < 1) return resultNormal(valueString("undefined"));
 
@@ -51,6 +52,7 @@ static InterpreterResult builtinType(int argc, RuntimeValue *argv, RuntimeEnv *e
 /* Returns length of string, array, or object */
 
 static InterpreterResult builtinLen(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)error;
   (void)env;
   if (argc < 1) return resultFlow(FLOW_ERROR, valueNull());
 
@@ -75,6 +77,7 @@ static InterpreterResult builtinLen(int argc, RuntimeValue *argv, RuntimeEnv *en
 
 static InterpreterResult builtinIsNull(int argc, RuntimeValue *argv, RuntimeEnv *env,
                                        Error *error) {
+  (void)error;
   (void)env;
   if (argc < 1) return resultNormal(valueBoolean(true));
   return resultNormal(valueBoolean(argv[0].type == VALUE_NULL));
@@ -84,6 +87,7 @@ static InterpreterResult builtinIsNull(int argc, RuntimeValue *argv, RuntimeEnv 
 
 static InterpreterResult builtinToNumber(int argc, RuntimeValue *argv, RuntimeEnv *env,
                                          Error *error) {
+  (void)error;
   (void)env;
   if (argc < 1) return resultNormal(valueNumber(0));
 
@@ -111,6 +115,7 @@ static InterpreterResult builtinToNumber(int argc, RuntimeValue *argv, RuntimeEn
 
 static InterpreterResult builtinToString(int argc, RuntimeValue *argv, RuntimeEnv *env,
                                          Error *error) {
+  (void)error;
   (void)env;
   if (argc < 1) return resultNormal(valueString(""));
 

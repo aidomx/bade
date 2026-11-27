@@ -81,6 +81,8 @@ static void *threadWrapper(void *arg) {
 
 /* ==================== thread.create(fn) ==================== */
 static InterpreterResult threadCreate(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)env;
+  (void)error;
   if (argc < 1 || (argv[0].type != VALUE_NATIVE_FUNCTION && argv[0].type != VALUE_FUNCTION))
     return resultFlow(FLOW_ERROR, valueString("thread.create() expects a function"));
 
@@ -118,6 +120,8 @@ static InterpreterResult threadCreate(int argc, RuntimeValue *argv, RuntimeEnv *
 
 /* ==================== thread.join(handle) ==================== */
 static InterpreterResult threadJoin(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)env;
+  (void)error;
   if (argc < 1 || argv[0].type != VALUE_NUMBER)
     return resultFlow(FLOW_ERROR, valueString("thread.join() expects a thread handle"));
 
@@ -139,6 +143,8 @@ static InterpreterResult threadJoin(int argc, RuntimeValue *argv, RuntimeEnv *en
 
 /* ==================== thread.sleep(ms) ==================== */
 static InterpreterResult threadSleep(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)env;
+  (void)error;
   if (argc < 1) return resultFlow(FLOW_ERROR, valueString("thread.sleep() expects milliseconds"));
 
   long ms = 0;
@@ -159,6 +165,10 @@ static InterpreterResult threadSleep(int argc, RuntimeValue *argv, RuntimeEnv *e
 
 /* ==================== thread.id() ==================== */
 static InterpreterResult threadId(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)argc;
+  (void)argv;
+  (void)env;
+  (void)error;
   /* Return a hash of the current pthread_t as an integer */
   pthread_t self = pthread_self();
   long id = 0;
@@ -171,6 +181,10 @@ static InterpreterResult threadId(int argc, RuntimeValue *argv, RuntimeEnv *env,
 /* ==================== thread.count() ==================== */
 static InterpreterResult threadCountFn(int argc, RuntimeValue *argv, RuntimeEnv *env,
                                        Error *error) {
+  (void)argc;
+  (void)argv;
+  (void)env;
+  (void)error;
   pthread_mutex_lock(&tableMutex);
   int active = 0;
   for (int i = 0; i < threadCount; i++)
@@ -190,6 +204,10 @@ static void addEntry(struct RuntimeObjectEntry **head, const char *name, NativeF
 }
 
 InterpreterResult stdThreadInit(Node *node, int id, RuntimeEnv *env, Error *error) {
+  (void)env;
+  (void)error;
+  (void)id;
+  (void)node;
   struct RuntimeObjectEntry *entries = NULL;
 
   addEntry(&entries, "create", threadCreate, 1);

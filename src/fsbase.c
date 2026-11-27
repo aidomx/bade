@@ -63,6 +63,7 @@ InterpreterResult fsbaseReadString(const char *path, Error *error) {
 
 /* ==================== fsbase.write(path, content) ==================== */
 static InterpreterResult fsWrite(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)env;
   if (argc < 2 || argv[0].type != VALUE_STRING || !argv[0].as.string ||
       argv[1].type != VALUE_STRING || !argv[1].as.string)
     return fsError(error, "TypeError", "fsbase.write() expects (path, content) strings");
@@ -78,6 +79,7 @@ static InterpreterResult fsWrite(int argc, RuntimeValue *argv, RuntimeEnv *env, 
 
 /* ==================== fsbase.append(path, content) ==================== */
 static InterpreterResult fsAppend(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)env;
   if (argc < 2 || argv[0].type != VALUE_STRING || !argv[0].as.string ||
       argv[1].type != VALUE_STRING || !argv[1].as.string)
     return fsError(error, "TypeError", "fsbase.append() expects (path, content) strings");
@@ -93,6 +95,7 @@ static InterpreterResult fsAppend(int argc, RuntimeValue *argv, RuntimeEnv *env,
 
 /* ==================== fsbase.size(path) ==================== */
 static InterpreterResult fsSize(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)env;
   if (argc < 1 || argv[0].type != VALUE_STRING || !argv[0].as.string)
     return fsError(error, "TypeError", "fsbase.size() expects a string path");
   struct stat st;
@@ -103,6 +106,7 @@ static InterpreterResult fsSize(int argc, RuntimeValue *argv, RuntimeEnv *env, E
 
 /* ==================== fsbase.isDir(path) ==================== */
 static InterpreterResult fsIsDir(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)env;
   if (argc < 1 || argv[0].type != VALUE_STRING || !argv[0].as.string)
     return fsError(error, "TypeError", "fsbase.isDir() expects a string path");
   struct stat st;
@@ -112,6 +116,7 @@ static InterpreterResult fsIsDir(int argc, RuntimeValue *argv, RuntimeEnv *env, 
 
 /* ==================== fsbase.exists(path) ==================== */
 static InterpreterResult fsExists(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)env;
   if (argc < 1 || argv[0].type != VALUE_STRING || !argv[0].as.string)
     return fsError(error, "TypeError", "fsbase.exists() expects a string path");
   struct stat st;
@@ -120,6 +125,7 @@ static InterpreterResult fsExists(int argc, RuntimeValue *argv, RuntimeEnv *env,
 
 /* ==================== fsbase.remove(path) ==================== */
 static InterpreterResult fsRemove(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)env;
   if (argc < 1 || argv[0].type != VALUE_STRING || !argv[0].as.string)
     return fsError(error, "TypeError", "fsbase.remove() expects a string path");
   if (remove(argv[0].as.string) != 0) return fsError(error, "IOError", "cannot remove file");
@@ -138,6 +144,10 @@ static void addEntry(struct RuntimeObjectEntry **head, const char *name, NativeF
 }
 
 InterpreterResult stdFsbaseInit(Node *node, int id, RuntimeEnv *env, Error *error) {
+  (void)env;
+  (void)error;
+  (void)id;
+  (void)node;
   struct RuntimeObjectEntry *entries = NULL;
 
   addEntry(&entries, "read", fsRead, 1);

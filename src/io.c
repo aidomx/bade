@@ -13,6 +13,8 @@ InterpreterResult rupaIoInput(int argc, RuntimeValue *argv, RuntimeEnv *env, Err
 
 /* ==================== io.input(prompt?) ==================== */
 InterpreterResult rupaIoInput(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)env;
+  (void)error;
   /* Print prompt if provided */
   if (argc >= 1 && argv[0].type == VALUE_STRING && argv[0].as.string) {
     printf("%s", argv[0].as.string);
@@ -45,6 +47,8 @@ InterpreterResult rupaIoInput(int argc, RuntimeValue *argv, RuntimeEnv *env, Err
 
 /* ==================== io.toNumber(str) ==================== */
 static InterpreterResult ioToNumber(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)env;
+  (void)error;
   if (argc < 1 || argv[0].type != VALUE_STRING || !argv[0].as.string)
     return resultNormal(valueNull());
 
@@ -78,6 +82,10 @@ void stdIoSetRawMode(bool active) {
 }
 
 InterpreterResult stdIoInit(Node *node, int id, RuntimeEnv *env, Error *error) {
+  (void)env;
+  (void)error;
+  (void)id;
+  (void)node;
   struct RuntimeObjectEntry *entries = NULL;
 
   addEntry(&entries, "input", rupaIoInput, 0);
