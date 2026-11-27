@@ -4,4 +4,5 @@ compile*.json
 dist
 lib
 modules
-.rbot
+.satria
+*.bak
