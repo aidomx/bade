@@ -142,7 +142,10 @@ static InterpreterResult builtinToString(int argc, RuntimeValue *argv, RuntimeEn
 
 /* ==================== Register builtins ==================== */
 
-/* rupamemory.c — sistem memori rupa (sizeof/pin family) */
+/* print_format.c — println (print + newline otomatis) */
+extern void printBuiltinsInit(RuntimeEnv *env);
+
+/* rupamemory.c — sizeof, view type check, operasi blok (ccpy/cmove/cset) */
 extern void rupaMemoryInit(RuntimeEnv *env);
 
 /* memory.c — sistem memori type-driven (new/del/typed, dupl/compare) */
@@ -156,6 +159,9 @@ void builtinsInit(RuntimeEnv *env) {
   semSet(env, "isNull", valueNativeFunction("isNull", builtinIsNull, 1));
   semSet(env, "toNumber", valueNativeFunction("toNumber", builtinToNumber, 1));
   semSet(env, "toString", valueNativeFunction("toString", builtinToString, 1));
+  /* println(...) — print + newline otomatis (print_format.c). Native
+   * function variadic, jadi pola print (format/stream/color) ikut. */
+  printBuiltinsInit(env);
 
   /* Pola 4 (design/next_print.txt): stream target print — handle FILE*
    * dibungkus VALUE_PTR; printStreamOf() memvalidasi hanya stdout/

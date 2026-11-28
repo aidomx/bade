@@ -216,6 +216,23 @@ static void renderOneArg(char **out, size_t *len, size_t *cap, RuntimeValue v,
   valuePrintTo(out, len, cap, v);
 }
 
+/* Render satu string format + args (pola 3 + arg berlebih). Dipakai
+ * print (lewat printRenderArgs, hanya saat countSpecs > 0) dan snprint
+ * (selalu, paritas C: "100%%" -> "100%"). Tanpa konversi valid, fmt
+ * disalin apa adanya; arg berlebih dirender dengan pemisah spasi. */
+static void renderFormatArgs(char **out, size_t *len, size_t *cap, const char *fmt,
+                             RuntimeValue *args, int argc, RuntimeEnv *env, Error *error,
+                             bool interp) {
+  int specs = countSpecs(fmt);
+  formatPrintString(out, len, cap, fmt, args, argc, error);
+  /* Arg lebih banyak dari konversi: sambung dengan spasi (pola 2). */
+  int used = argc < specs ? argc : specs;
+  for (int i = used; i < argc; i++) {
+    printBufAppend(out, len, cap, " ");
+    renderOneArg(out, len, cap, args[i], env, error, interp);
+  }
+}
+
 int printRenderArgs(RuntimeValue *args, int argc, RuntimeEnv *env, Error *error,
                     FILE *fallback, bool interp, bool *streamed) {
   *streamed = false;
@@ -251,13 +268,8 @@ int printRenderArgs(RuntimeValue *args, int argc, RuntimeEnv *env, Error *error,
   }
 
   if (fmt) {
-    formatPrintString(&buf, &len, &cap, fmt, args + first + 1, argc - first - 1, error);
-    /* Arg lebih banyak dari konversi: sambung dengan spasi (pola 2). */
-    int used = argc - first - 1 < specs ? argc - first - 1 : specs;
-    for (int i = first + 1 + used; i < argc; i++) {
-      printBufAppend(&buf, &len, &cap, " ");
-      renderOneArg(&buf, &len, &cap, args[i], env, error, interp);
-    }
+    renderFormatArgs(&buf, &len, &cap, fmt, args + first + 1, argc - first - 1, env, error,
+                     interp);
   } else {
     for (int i = first; i < argc; i++) {
       if (i > first) printBufAppend(&buf, &len, &cap, " ");
@@ -274,4 +286,127 @@ int printRenderArgs(RuntimeValue *args, int argc, RuntimeEnv *env, Error *error,
   if (out == stderr) fflush(stderr);
   *streamed = (out == stderr); /* stdout ikut buffering standar */
   return first;
+}
+
+/* ==================== println ==================== */
+
+/* println(...) — print + tepat satu '\n' di stream yang sama.
+ * Native function variadic (bukan keyword) supaya otomatis tersedia di
+ * interpreter, mesin IR, dan backend C lewat jalur native call biasa.
+ * interp = false: render mentah, sama dengan jalur IR dan -o, sehingga
+ * output ketiga mesin identik. Newline tetap ditulis walau render
+ * menghasilkan error (SpecError), sejajar print yang sudah menulis
+ * sebagian output sebelum error. */
+static InterpreterResult builtinPrintln(int argc, RuntimeValue *argv, RuntimeEnv *env,
+                                        Error *error) {
+  FILE *out = stdout;
+  if (argc > 0 && argv) {
+    FILE *stream = printStreamOf(argv[0]);
+    if (stream) out = stream;
+  }
+
+  bool streamed = false;
+  printRenderArgs(argv, argc, env, error, stdout, false, &streamed);
+
+  fputc('\n', out);
+  if (out == stderr) fflush(stderr);
+  return resultNormal(valueNull());
+}
+
+/* ==================== snprint ==================== */
+
+/* snprint(dest, size, fmt, ...) — paritas snprintf C: tulis hasil
+ * render ke blok GC `dest`, selalu NUL-terminated bila size > 0, dan
+ * return jumlah karakter yang seharusnya ditulis (tanpa NUL) sehingga
+ * bisa > size-1 saat terpotong. Tanpa interpolasi (interp = false),
+ * sama seperti jalur IR/-o. `snprint(null, 0, fmt, ...)` = mode hitung
+ * panjang. Semua validasi dilakukan sebelum dest disentuh. */
+static InterpreterResult builtinSnprint(int argc, RuntimeValue *argv, RuntimeEnv *env,
+                                        Error *error) {
+  if (argc < 3) {
+    addRuntimeError(error, ERR_TYPE_MISMATCH, "snprint(dest, size, fmt, ...)",
+                    "expects at least 3 arguments");
+    return resultFlow(FLOW_ERROR, valueNull());
+  }
+  if (argv[1].type != VALUE_NUMBER || argv[1].as.number < 0) {
+    addRuntimeError(error, ERR_TYPE_MISMATCH, "snprint(dest, size, fmt, ...)",
+                    "size must be a non-negative number");
+    return resultFlow(FLOW_ERROR, valueNull());
+  }
+  long long size = argv[1].as.number;
+
+  void *dest = NULL;
+  if (argv[0].type == VALUE_NULL || (argv[0].type == VALUE_PTR && !argv[0].as.ptr)) {
+    /* dest null hanya sah untuk mode hitung (size 0). */
+    if (size > 0) {
+      addRuntimeError(error, ERR_TYPE_MISMATCH, "snprint(dest, size, fmt, ...)",
+                      "dest must be a GC-owned ptr when size > 0");
+      return resultFlow(FLOW_ERROR, valueNull());
+    }
+  } else if (argv[0].type != VALUE_PTR) {
+    addRuntimeError(error, ERR_TYPE_MISMATCH, "snprint(dest, size, fmt, ...)",
+                    "dest must be a GC-owned ptr");
+    return resultFlow(FLOW_ERROR, valueNull());
+  } else {
+    dest = argv[0].as.ptr;
+  }
+
+  if (dest) {
+    if (gcregisview(dest)) {
+      addError(error, (ErrorInfo){.code = "MemoryError",
+                                  .message = "snprint: handle is a view into a struct block "
+                                             "— snprint the owner block instead",
+                                  .line = 0,
+                                  .row = 0,
+                                  .type = ERR_MEMORY});
+      return resultFlow(FLOW_ERROR, valueNull());
+    }
+    if (gcfind(dest) < 0) {
+      addRuntimeError(error, ERR_MEMORY, "snprint(dest, size, fmt, ...)",
+                      "dest not owned by GC");
+      return resultFlow(FLOW_ERROR, valueNull());
+    }
+    size_t block = gcsize(dest);
+    if ((size_t)size > block) {
+      char message[128];
+      snprintf(message, sizeof(message),
+               "size %lld exceeds dest block size %zu — refusing to overflow", size, block);
+      addError(error, (ErrorInfo){.code = "RangeError",
+                                  .message = message,
+                                  .line = 0,
+                                  .row = 0,
+                                  .type = ERR_INDEX_OUT_OF_BOUNDS});
+      return resultFlow(FLOW_ERROR, valueNull());
+    }
+  }
+
+  if (argv[2].type != VALUE_STRING) {
+    addRuntimeError(error, ERR_TYPE_MISMATCH, "snprint(dest, size, fmt, ...)",
+                    "fmt must be a string");
+    return resultFlow(FLOW_ERROR, valueNull());
+  }
+  const char *fmt = argv[2].as.string ? argv[2].as.string : "";
+
+  /* Render penuh ke buffer sementara supaya truncation tidak memotong
+   * konversi di tengah; len = nilai return snprintf. */
+  char *buf = NULL;
+  size_t len = 0, cap = 0;
+  renderFormatArgs(&buf, &len, &cap, fmt, argv + 3, argc - 3, env, error, false);
+
+  if (dest && size > 0) {
+    size_t limit = (size_t)size - 1;
+    size_t copy = len < limit ? len : limit;
+    if (copy > 0) memcpy(dest, buf, copy);
+    ((char *)dest)[copy] = '\0';
+  }
+  free(buf);
+  return resultNormal(valueNumber((long long)len));
+}
+
+void printBuiltinsInit(RuntimeEnv *env) {
+  if (!env) return;
+  /* paramCount = 0 hanya metadata; native function tidak menegakkan
+   * arity (interpretCall memakai ast->call.length), jadi variadic aman. */
+  semSet(env, "println", valueNativeFunction("println", builtinPrintln, 0));
+  semSet(env, "snprint", valueNativeFunction("snprint", builtinSnprint, 3));
 }
