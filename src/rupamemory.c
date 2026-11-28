@@ -7,8 +7,8 @@
  * sangat cocok"): satu-satunya API alokasi kini new/del/Contract
  * (src/stdlib/memory.c). File ini kini hanya menampung OPERASI BLOK
  * (batch 2): cset/cmove/ccpy (lapisan rendah di atas
- * handle Contract) + dup family (dupl; dupin/maxdupin masih berfungsi
- * tapi TIDAK di-expose di docs).
+ * handle Contract). Dup family pindah ke memory_builtin.c: dupl (dupin/
+ * maxdupin) dan compare (pincmp).
  */
 
 /* ==================== sizeof ==================== */
@@ -68,7 +68,7 @@ bool rupaMemorySizeOf(const char *type, int *outSize) {
  * (design/new_memory.txt C4: "view check jadi lookup; provenance sizeof
  * pin jadi legacy"). Tipe handle tercatat saat alokasi:
  *   - new T() / Contract: gcregsettype(handle, T) — lookup langsung
- *   - dupl/dupin: ptr TANPA tipe — sesuai design string-slot, hanya
+ *   - dupl: ptr TANPA tipe — sesuai design string-slot, hanya
  *     boleh masuk variable bertipe "ptr" atau "string" (handle slot
  *     read/write-through sebagai string).
  * Return true bila value bukan handle GC (bukan urusan check ini). */
@@ -94,7 +94,7 @@ bool memoryHandleTypeCheck(RuntimeValue value, const char *type, Error *error) {
     return false;
   }
 
-  /* Handle tanpa tipe (dupl/dupin): design str_memory.txt — slot string
+  /* Handle tanpa tipe (dupl): design str_memory.txt — slot string
    * transparan; masuk variable "string"/"ptr" OK, selain itu tolak. */
   if (!strcmp(type, "string") || !strcmp(type, "ptr")) return true;
   if (error)
@@ -198,64 +198,13 @@ static InterpreterResult builtinCset(int argc, RuntimeValue *argv, RuntimeEnv *e
   return resultNormal(valuePtr((void *)ptr));
 }
 
-/* pincmp(a, b, n) — memcmp; < 0 / 0 / > 0. Baca: ptr GC atau string. */
-static InterpreterResult builtinPincmp(int argc, RuntimeValue *argv, RuntimeEnv *env,
-                                       Error *error) {
-  (void)env;
-  const void *a = NULL;
-  const void *b = NULL;
-  if (argc < 3 || !memArgRead(argv[0], false, "pincmp", error, &a) ||
-      !memArgRead(argv[1], false, "pincmp", error, &b) || memArgSize(argv[2], "pincmp", error) < 0)
-    return resultFlow(FLOW_ERROR, valueNull());
-  size_t n = (size_t)argv[2].as.number;
-  return resultNormal(valueNumber(gccmp(a, b, n)));
-}
-
-/* dupin(str) — strdup ke memori terdaftar GC; return ptr. */
-static InterpreterResult builtinDupin(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
-  (void)env;
-  if (argc < 1 || argv[0].type != VALUE_STRING) {
-    if (error)
-      addError(error, (ErrorInfo){.code = "TypeError",
-                                  .message = "dupin(str) expects a string",
-                                  .line = 0,
-                                  .row = 0,
-                                  .type = ERR_TYPE_MISMATCH});
-    return resultFlow(FLOW_ERROR, valueNull());
-  }
-
-  char *copy = gcdup(argv[0].as.string ? argv[0].as.string : "");
-  return resultNormal(valuePtr(copy));
-}
-
-/* maxdupin(str, n) — strndup maksimal n karakter, selalu NUL-terminated
- * (n + 1 byte); return ptr. */
-static InterpreterResult builtinMaxdupin(int argc, RuntimeValue *argv, RuntimeEnv *env,
-                                         Error *error) {
-  (void)env;
-  if (argc < 2 || argv[0].type != VALUE_STRING || argv[1].type != VALUE_NUMBER ||
-      argv[1].as.number < 0) {
-    if (error)
-      addError(error, (ErrorInfo){.code = "TypeError",
-                                  .message = "maxdupin(str, n) expects (string, number)",
-                                  .line = 0,
-                                  .row = 0,
-                                  .type = ERR_TYPE_MISMATCH});
-    return resultFlow(FLOW_ERROR, valueNull());
-  }
-  char *copy = gcndup(argv[0].as.string ? argv[0].as.string : "", (size_t)argv[1].as.number);
-  return resultNormal(valuePtr(copy));
-}
-
 /* Register blok ops — global, tanpa import. Nama contract:
- * cset/cmove/ccpy (dulu setpin/movepin/copypin). */
+ * cset/cmove/ccpy (dulu setpin/movepin/copypin).
+ * pincmp/dupin/maxdupin sudah dipensiunkan; penggantinya compare/dupl di
+ * memory_builtin.c. */
 void rupaMemoryInit(RuntimeEnv *env) {
   if (!env) return;
   semSet(env, "ccpy", valueNativeFunction("ccpy", builtinCcpy, 3));
   semSet(env, "cmove", valueNativeFunction("cmove", builtinCmove, 3));
   semSet(env, "cset", valueNativeFunction("cset", builtinCset, 3));
-  semSet(env, "pincmp", valueNativeFunction("pincmp", builtinPincmp, 3));
-  // alokasi string (batch 2)
-  semSet(env, "dupin", valueNativeFunction("dupin", builtinDupin, 1));
-  semSet(env, "maxdupin", valueNativeFunction("maxdupin", builtinMaxdupin, 2));
 }
