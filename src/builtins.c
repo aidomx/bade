@@ -145,7 +145,7 @@ static InterpreterResult builtinToString(int argc, RuntimeValue *argv, RuntimeEn
 /* rupamemory.c — sistem memori rupa (sizeof/pin family) */
 extern void rupaMemoryInit(RuntimeEnv *env);
 
-/* memory.c — sistem memori type-driven (new/del Contract, dupl/compare) */
+/* memory.c — sistem memori type-driven (new/del/typed, dupl/compare) */
 extern void memoryInit(RuntimeEnv *env);
 
 void builtinsInit(RuntimeEnv *env) {
@@ -177,6 +177,6 @@ void builtinsInit(RuntimeEnv *env) {
   semSet(env, "U_WHITE", valueColor(0xFFFFFF));
   // memory management (pin family) — global, tanpa import
   rupaMemoryInit(env);
-  // memory management type-driven (new/del/Contract, dupl/compare)
+  // memory management type-driven (new/del/typed, dupl/compare)
   memoryInit(env);
 }

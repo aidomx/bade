@@ -2,7 +2,7 @@
 
 /* memory_index.c — indexing VALUE_PTR (x[i] baca/tulis), interpreter
  * dan IR machine. Unit hasil split memory.c:
- *   memory_new.c     — new/Contract (alokasi type-driven)
+ *   memory_new.c     — new T() (alokasi type-driven)
  *   memory_member.c  — member access struct + string slot
  *   memory_builtin.c — del/dupl/compare + memoryInit
  */

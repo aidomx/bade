@@ -2,10 +2,87 @@
 
 /* memory_builtin.c — del (free variadic/array) + builtin dupl/compare
  * (design/str_memory.txt) + memoryInit. Unit hasil split memory.c:
- *   memory_new.c     — new/Contract (alokasi type-driven)
+ *   memory_new.c     — new T() (alokasi type-driven)
  *   memory_index.c   — indexing VALUE_PTR (get/set interpreter+IR)
  *   memory_member.c  — member access struct + string slot
  */
+
+/* ==================== mc / mcc / remc ==================== */
+
+/* mc(n) — malloc n BYTE mentah (tidak di-zero). Elemen terdaftar
+ * sebesar 1 byte, jadi x[i] mengakses byte ke-i; untuk blok ber-elemen
+ * lebih besar pakai mcc(count, size). */
+static InterpreterResult builtinMc(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)env;
+  if (argc < 1 || argv[0].type != VALUE_NUMBER || argv[0].as.number <= 0) {
+    addRuntimeError(error, ERR_TYPE_MISMATCH, "mc(n)", "n must be a positive byte count");
+    return resultFlow(FLOW_ERROR, valueNull());
+  }
+  void *handle = gcmall((size_t)argv[0].as.number);
+  if (!handle) {
+    addRuntimeError(error, ERR_INTERNAL, "mc(n)", "out of memory");
+    return resultFlow(FLOW_ERROR, valueNull());
+  }
+  gcsetelem(handle, (size_t)argv[0].as.number);
+  return resultNormal(valuePtr(handle));
+}
+
+/* mcc(count, size) — calloc: count elemen sebesar size byte, zeroed.
+ * Elemen terdaftar di registry sehingga x[i] bisa diakses. */
+static InterpreterResult builtinMcc(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)env;
+  if (argc < 2 || argv[0].type != VALUE_NUMBER || argv[0].as.number <= 0 ||
+      argv[1].type != VALUE_NUMBER || argv[1].as.number <= 0) {
+    addRuntimeError(error, ERR_TYPE_MISMATCH, "mcc(count, size)",
+                    "count and size must be positive numbers");
+    return resultFlow(FLOW_ERROR, valueNull());
+  }
+  void *handle = gccalloc((size_t)argv[0].as.number, (size_t)argv[1].as.number);
+  if (!handle) {
+    addRuntimeError(error, ERR_INTERNAL, "mcc(count, size)", "out of memory");
+    return resultFlow(FLOW_ERROR, valueNull());
+  }
+  return resultNormal(valuePtr(handle));
+}
+
+/* remc(ptr, n) — realloc ke n BYTE. Metadata elemen dipertahankan bila
+ * n masih kelipatan ukuran elemen lama; selain itu blok menjadi raw.
+ * Handle lama dangling (realloc selalu pindah). */
+static InterpreterResult builtinRemc(int argc, RuntimeValue *argv, RuntimeEnv *env,
+                                     Error *error) {
+  (void)env;
+  if (argc < 2 || argv[0].type != VALUE_PTR || !argv[0].as.ptr) {
+    addRuntimeError(error, ERR_TYPE_MISMATCH, "remc(ptr, n)", "ptr must be a GC-owned handle");
+    return resultFlow(FLOW_ERROR, valueNull());
+  }
+  if (argv[1].type != VALUE_NUMBER || argv[1].as.number <= 0) {
+    addRuntimeError(error, ERR_TYPE_MISMATCH, "remc(ptr, n)", "n must be a positive byte count");
+    return resultFlow(FLOW_ERROR, valueNull());
+  }
+  void *ptr = argv[0].as.ptr;
+  if (gcregisview(ptr)) {
+    addRuntimeError(error, ERR_MEMORY, "remc(ptr, n)",
+                    "handle is a view into a struct block — realloc the owner instead");
+    return resultFlow(FLOW_ERROR, valueNull());
+  }
+  if (gcfind(ptr) < 0) {
+    addRuntimeError(error, ERR_MEMORY, "remc(ptr, n)", "pointer not owned by GC");
+    return resultFlow(FLOW_ERROR, valueNull());
+  }
+
+  size_t bytes = (size_t)argv[1].as.number;
+  size_t oldSize = gcsize(ptr);
+  size_t oldElems = gcelem(ptr);
+  size_t elemBytes = (oldElems > 0 && oldSize > 0) ? oldSize / oldElems : 0;
+
+  void *handle = gcrealloc(ptr, bytes);
+  if (!handle) {
+    addRuntimeError(error, ERR_INTERNAL, "remc(ptr, n)", "out of memory");
+    return resultFlow(FLOW_ERROR, valueNull());
+  }
+  gcsetelem(handle, (elemBytes > 0 && bytes % elemBytes == 0) ? bytes / elemBytes : 0);
+  return resultNormal(valuePtr(handle));
+}
 
 /* ==================== del ==================== */
 
@@ -136,4 +213,8 @@ void memoryInit(RuntimeEnv *env) {
   /* dupl/compare (design/str_memory.txt) — global, tanpa import. */
   semSet(env, "dupl", valueNativeFunction("dupl", builtinDupl, 1));
   semSet(env, "compare", valueNativeFunction("compare", builtinCompare, 2));
+  /* Alokasi C-style: mc(malloc), mcc(calloc), remc(realloc). */
+  semSet(env, "mc", valueNativeFunction("mc", builtinMc, 1));
+  semSet(env, "mcc", valueNativeFunction("mcc", builtinMcc, 2));
+  semSet(env, "remc", valueNativeFunction("remc", builtinRemc, 2));
 }

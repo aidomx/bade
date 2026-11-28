@@ -12,34 +12,175 @@ static InterpreterResult osError(Error *error, const char *code,
   return resultFlow(FLOW_ERROR, valueNull());
 }
 
-/* ==================== os.exec(cmd) ==================== */
+/* ==================== os.exec(cmd, callback?) ==================== */
+
+/* Nama parameter dari AST — termasuk parameter beranotasi (`line: string`). */
+static const char *osParamName(Node *node, int id) {
+  if (!node || id < 0 || id >= node->length)
+    return NULL;
+  AstNode *a = &node->ast[id];
+  if (a->type == NODE_IDENTIFIER)
+    return a->identifier.name;
+  if (a->type == NODE_LITERAL_ID)
+    return a->string.value;
+  if (a->type == NODE_ANNOTATION && a->annotation.name >= 0 &&
+      a->annotation.name < node->length &&
+      node->ast[a->annotation.name].type == NODE_IDENTIFIER)
+    return node->ast[a->annotation.name].identifier.name;
+  return NULL;
+}
+
+/* Panggil callback (fungsi rupa maupun native) dengan satu argumen. */
+static InterpreterResult osCallCallback(RuntimeValue fn, RuntimeValue arg,
+                                        Error *error) {
+  if (fn.type == VALUE_NATIVE_FUNCTION && fn.as.nativeFunc)
+    return fn.as.nativeFunc->func(1, &arg, NULL, error);
+
+  if (fn.type == VALUE_FUNCTION && fn.as.function) {
+    RuntimeFunction *f = fn.as.function;
+    RuntimeEnv *local = semCreateEnv(f->closure);
+    if (!local)
+      return osError(error, "InternalError", "os.exec() failed to create callback env");
+
+    if (f->paramLength > 0) {
+      const char *name = osParamName(f->node, f->params[0]);
+      if (name)
+        semSet(local, name, arg);
+    }
+
+    InterpreterResult r = interpretNode(f->node, f->body, local, error);
+    if (r.flow == FLOW_RETURN)
+      r = resultNormal(r.value);
+    return r;
+  }
+
+  return osError(error, "TypeError", "os.exec() expects a function callback");
+}
+
+/* Tambah data ke buffer dinamis (realloc, selalu NUL-terminated). */
+static bool osBufAppend(char **buf, size_t *len, size_t *cap, const char *data,
+                        size_t n) {
+  if (*len + n + 1 > *cap) {
+    size_t next = (*cap) ? (*cap) * 2 : 4096;
+    while (next < *len + n + 1)
+      next *= 2;
+    char *tmp = realloc(*buf, next);
+    if (!tmp)
+      return false;
+    *buf = tmp;
+    *cap = next;
+  }
+  memcpy(*buf + *len, data, n);
+  *len += n;
+  (*buf)[*len] = '\0';
+  return true;
+}
+
 static InterpreterResult osExec(int argc, RuntimeValue *argv, RuntimeEnv *env,
                                 Error *error) {
   (void)env;
   if (argc < 1 || argv[0].type != VALUE_STRING)
     return osError(error, "TypeError", "os.exec() expects a string argument");
 
-  FILE *fp = popen(argv[0].as.string, "r");
+  /* Callback opsional: output dikirim per baris selagi command berjalan. */
+  bool hasCallback = false;
+  RuntimeValue callback = valueNull();
+  if (argc >= 2 && argv[1].type != VALUE_NULL) {
+    if (argv[1].type != VALUE_FUNCTION && argv[1].type != VALUE_NATIVE_FUNCTION)
+      return osError(error, "TypeError", "os.exec() callback must be a function");
+    callback = argv[1];
+    hasCallback = true;
+  }
+
+  /* Gabungkan stderr ke stdout supaya pesan error ikut tersalurkan ke
+   * callback dan ke nilai balik. Command dibungkus `( ... )` agar
+   * redirect berlaku untuk seluruh rangkaian (`a; b`), bukan hanya
+   * perintah terakhir. */
+  size_t cmdLen = strlen(argv[0].as.string);
+  char *fullCmd = malloc(cmdLen + 10);
+  if (!fullCmd)
+    return osError(error, "IOError", "out of memory");
+  snprintf(fullCmd, cmdLen + 10, "( %s ) 2>&1", argv[0].as.string);
+
+  FILE *fp = popen(fullCmd, "r");
+  free(fullCmd);
   if (!fp)
     return osError(error, "IOError", "failed to execute command");
 
   char buf[4096];
-  size_t total = 0;
   char *out = NULL;
+  size_t total = 0, outCap = 0;
+  char *line = NULL;
+  size_t lineLen = 0, lineCap = 0;
+  bool failed = false;
+
   while (fgets(buf, sizeof(buf), fp)) {
     size_t len = strlen(buf);
-    char *tmp = realloc(out, total + len + 1);
-    if (!tmp) {
-      free(out);
-      pclose(fp);
-      return resultFlow(FLOW_ERROR, valueNull());
+    if (!osBufAppend(&out, &total, &outCap, buf, len)) {
+      failed = true;
+      break;
     }
-    out = tmp;
-    memcpy(out + total, buf, len);
-    total += len;
-    out[total] = '\0';
+    if (!hasCallback)
+      continue;
+
+    /* Pecah per baris; newline ikut dikirim supaya callback `print`
+     * mereproduksi output command apa adanya (print tidak menambah \n). */
+    char *p = buf;
+    while (*p) {
+      char *nl = strchr(p, '\n');
+      if (!nl) {
+        if (!osBufAppend(&line, &lineLen, &lineCap, p, strlen(p))) {
+          failed = true;
+          break;
+        }
+        break;
+      }
+      if (!osBufAppend(&line, &lineLen, &lineCap, p, (size_t)(nl - p)) ||
+          !osBufAppend(&line, &lineLen, &lineCap, "\n", 1)) {
+        failed = true;
+        break;
+      }
+
+      RuntimeValue lineVal = valueString(line ? line : "");
+      InterpreterResult cr = osCallCallback(callback, lineVal, error);
+      lineLen = 0;
+      if (line)
+        line[0] = '\0';
+      /* Streaming: pastikan output callback langsung terlihat juga saat
+       * stdout di-pipe/redirect (bukan hanya mode line-buffered tty). */
+      if (cr.flow == FLOW_NORMAL)
+        fflush(stdout);
+      if (cr.flow == FLOW_ERROR) {
+        pclose(fp);
+        free(out);
+        free(line);
+        return cr;
+      }
+      p = nl + 1;
+    }
+    if (failed)
+      break;
   }
+
+  /* Baris terakhir tanpa newline tetap dikirim. */
+  if (hasCallback && !failed && lineLen > 0) {
+    InterpreterResult cr = osCallCallback(callback, valueString(line), error);
+    if (cr.flow == FLOW_NORMAL)
+      fflush(stdout);
+    if (cr.flow == FLOW_ERROR) {
+      pclose(fp);
+      free(out);
+      free(line);
+      return cr;
+    }
+  }
+
   pclose(fp);
+  free(line);
+  if (failed) {
+    free(out);
+    return resultFlow(FLOW_ERROR, valueNull());
+  }
   if (!out)
     out = strdup("");
   RuntimeValue result = valueString(out);
@@ -317,7 +458,7 @@ InterpreterResult stdOsInit(Node *node, int id, RuntimeEnv *env, Error *error) {
   (void)node;
   struct RuntimeObjectEntry *entries = NULL;
 
-  addEntry(&entries, "exec", osExec, 1);
+  addEntry(&entries, "exec", osExec, 2);
   addEntry(&entries, "getcwd", osGetcwd, 0);
   addEntry(&entries, "scriptpath", osScriptpath, 0);
   addEntry(&entries, "scriptdir", osScriptdir, 0);

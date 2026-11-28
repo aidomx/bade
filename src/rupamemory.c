@@ -99,7 +99,7 @@ bool memoryHandleTypeCheck(RuntimeValue value, const char *type, Error *error) {
   if (!strcmp(type, "string") || !strcmp(type, "ptr")) return true;
   if (error)
     addRuntimeError(error, ERR_TYPE_MISMATCH, type,
-                    "untyped string handle (dupl) — use new Contract() for typed buffers");
+                    "untyped string handle (dupl) — use new T() for typed buffers");
   return false;
 }
 

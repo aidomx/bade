@@ -68,23 +68,6 @@ static void newTypeNormalize(const char *in, char *out, size_t capacity) {
   snprintf(out, capacity, "%s", in);
 }
 
-/* Arg 0 (src) dievaluasi jadi nilai primitif untuk handle scalar
- * (rebinding `p = 7` menulis nilai, bukan ptr) — deref via binding
- * bila arg berbentuk identifier. Return true bila *out = VALUE_PTR. */
-static bool newPtrArgDeref(Node *node, int argId, RuntimeEnv *env, RuntimeValue *out) {
-  if (!node || argId < 0 || argId >= node->length) return false;
-  AstNode *arg = &node->ast[argId];
-  const char *nm = arg->type == NODE_IDENTIFIER   ? arg->identifier.name
-                   : arg->type == NODE_LITERAL_ID ? arg->string.value
-                                                  : NULL;
-  if (!nm) return false;
-  RuntimeValue v = valueNull();
-  if (!semGet(env, nm, &v)) return false;
-  if (v.type != VALUE_PTR || !v.as.ptr) return false;
-  *out = v;
-  return true;
-}
-
 InterpreterResult memoryNewCall(Node *node, AstNode *ast, RuntimeEnv *env, Error *error,
                                 bool *handled) {
   *handled = false;
@@ -111,98 +94,11 @@ InterpreterResult memoryNewCall(Node *node, AstNode *ast, RuntimeEnv *env, Error
 
   int elemSize = 0;
   bool typed = rupaMemorySizeOf(type, &elemSize) && elemSize > 0;
-  bool isContract = !strcmp(type, "Contract");
-  bool isRecontract = !strcmp(type, "Recontract");
-
-  /* new Recontract(src, n) — realloc (design/new_memory.txt tabel:
-   * padanan repin). elemSize diambil dari registry blok src, bukan
-   * dari tipe — Recontract bukan tipe sesungguhnya. Handle lama
-   * dangling (realloc selalu pindah); type elemen src diturunkan. */
-  if (isRecontract) {
-    if (ast->call.length != 3) {
-      addRuntimeError(error, ERR_TYPE_MISMATCH, "new Recontract(src, n)",
-                      "expects exactly (src, count)");
-      return resultFlow(FLOW_ERROR, valueNull());
-    }
-    InterpreterResult r1 = interpretNode(node, ast->call.args[1], env, error);
-    if (r1.flow != FLOW_NORMAL) return r1;
-    InterpreterResult r2 = interpretNode(node, ast->call.args[2], env, error);
-    if (r2.flow != FLOW_NORMAL) return r2;
-
-    RuntimeValue src = r1.value;
-    if ((src.type != VALUE_PTR || !src.as.ptr) &&
-        !newPtrArgDeref(node, ast->call.args[1], env, &src)) {
-      addRuntimeError(error, ERR_TYPE_MISMATCH, "new Recontract(src, n)", "src must be a ptr");
-      return resultFlow(FLOW_ERROR, valueNull());
-    }
-    if (r2.value.type != VALUE_NUMBER || r2.value.as.number <= 0) {
-      addRuntimeError(error, ERR_TYPE_MISMATCH, "new Recontract(src, n)",
-                      "count must be a positive number");
-      return resultFlow(FLOW_ERROR, valueNull());
-    }
-    if (gcregisview(src.as.ptr)) {
-      addRuntimeError(error, ERR_MEMORY, "new Recontract(src, n)",
-                      "src is a view into a struct block — realloc the owner instead");
-      return resultFlow(FLOW_ERROR, valueNull());
-    }
-    if (gcfind(src.as.ptr) < 0) {
-      addRuntimeError(error, ERR_MEMORY, "new Recontract(src, n)", "pointer not owned by GC");
-      return resultFlow(FLOW_ERROR, valueNull());
-    }
-    {
-      size_t se = gcelem(src.as.ptr);
-      size_t ss = gcsize(src.as.ptr);
-      int esz = (se && se != GC_VIEW_MAGIC && ss) ? (int)(ss / se) : 0;
-      if (esz <= 0) {
-        addRuntimeError(error, ERR_MEMORY, "new Recontract(src, n)",
-                        "cannot determine element size of src");
-        return resultFlow(FLOW_ERROR, valueNull());
-      }
-      size_t count = (size_t)r2.value.as.number;
-      void *handle = gcarray(src.as.ptr, count, (size_t)esz);
-      if (!handle) {
-        addRuntimeError(error, ERR_INTERNAL, "new Recontract(src, n)", "out of memory");
-        return resultFlow(FLOW_ERROR, valueNull());
-      }
-      const char *st = gcregtype(src.as.ptr);
-      if (st) gcregsettype(handle, st);
-      return resultNormal(valuePtr(handle));
-    }
-  }
-
-  /* new Contract(count, elemsize) — calloc custom: ukuran elemen
-   * eksplisit dari argumen, bukan dari tipe anotasi (blok mentah
-   * ber-elemen kecil, mis. byte). Tanpa registrasi tipe elemen. */
-  if (isContract && ast->call.length == 3) {
-    InterpreterResult r1 = interpretNode(node, ast->call.args[1], env, error);
-    if (r1.flow != FLOW_NORMAL) return r1;
-    InterpreterResult r2 = interpretNode(node, ast->call.args[2], env, error);
-    if (r2.flow != FLOW_NORMAL) return r2;
-    if (r1.value.type != VALUE_NUMBER || r1.value.as.number <= 0 ||
-        r2.value.type != VALUE_NUMBER || r2.value.as.number <= 0) {
-      addRuntimeError(error, ERR_TYPE_MISMATCH, "new Contract(count, elemsize)",
-                      "count and elemsize must be positive numbers");
-      return resultFlow(FLOW_ERROR, valueNull());
-    }
-    void *handle =
-        gccalloc((size_t)r1.value.as.number, (size_t)r2.value.as.number);
-    if (!handle) {
-      addRuntimeError(error, ERR_INTERNAL, "new Contract(count, elemsize)", "out of memory");
-      return resultFlow(FLOW_ERROR, valueNull());
-    }
-    return resultNormal(valuePtr(handle));
-  }
 
   if (!typed) {
-    if (isContract) {
-      /* C1: Contract tanpa anotasi (polos) — kontraknya anotasi itu. */
-      addRuntimeError(error, ERR_TYPE_MISMATCH, "new Contract()",
-                      "requires a type annotation (e.g. p: number = new Contract())");
-    } else {
-      char message[512];
-      snprintf(message, sizeof(message), "unknown type '%s' in new T()", type);
-      addRuntimeError(error, ERR_UNDEFINED_VAR, type, message);
-    }
+    char message[512];
+    snprintf(message, sizeof(message), "unknown type '%s' in new T()", type);
+    addRuntimeError(error, ERR_UNDEFINED_VAR, type, message);
     return resultFlow(FLOW_ERROR, valueNull());
   }
 
@@ -255,122 +151,10 @@ InterpreterResult memoryNewCall(Node *node, AstNode *ast, RuntimeEnv *env, Error
     addRuntimeError(error, ERR_INTERNAL, "new T()", "out of memory");
     return resultFlow(FLOW_ERROR, valueNull());
   }
+  /* Registry v3: tipe elemen tercatat → view/annotation check berbasis
+   * lookup (sama seperti Contract dulu). */
+  if (type[0]) gcregsettype(handle, type);
   return resultNormal(valuePtr(handle));
-}
-
-/* ==================== Contract ==================== */
-
-/* Inti alokasi Contract: nama tipe (sudah dinormalisasi) + count elemen.
- * gccalloc(n, sizeof(T)) — zeroed; elemType tercatat di registry v3. */
-static InterpreterResult contractAlloc(const char *type, size_t count, RuntimeValue *out,
-                                       Error *error) {
-  int elemSize = 0;
-  if (!rupaMemorySizeOf(type, &elemSize) || elemSize <= 0) {
-    char message[512];
-    snprintf(message, sizeof(message), "unknown type '%s' in new Contract()", type);
-    addRuntimeError(error, ERR_UNDEFINED_VAR, type, message);
-    return resultFlow(FLOW_ERROR, valueNull());
-  }
-  void *handle = gccalloc(count, (size_t)elemSize);
-  if (!handle) {
-    addRuntimeError(error, ERR_INTERNAL, "new Contract()", "out of memory");
-    return resultFlow(FLOW_ERROR, valueNull());
-  }
-  gcregsettype(handle, type);
-  *out = valuePtr(handle);
-  return resultNormal(*out);
-}
-
-/* Contract di-resolve dari anotasi di SITE ASSIGNMENT (C1):
- * `p: T = new Contract(...)` — T dari anotasi, bukan dari argumen.
- * norm = true: anotasi 'T[]' direduksi ke elemen 'T' (C2: raw block);
- * tanpa anotasi = error. Return true + *out bila alokasi sukses.
- * *handled true berarti node memang `new Contract` (bukan jalur lain):
- * false + handled = error sudah ditulis (C1/arg/count); false + !handled
- * = bukan Contract, pemanggil lanjut jalur biasa. */
-bool memoryContractAssign(Node *node, int valueId, const char *annType, bool norm, RuntimeEnv *env,
-                          RuntimeValue *out, Error *error, bool *handled) {
-  (void)norm;
-  *handled = false;
-  if (!node || valueId < 0 || valueId >= node->length) return false;
-  AstNode *call = &node->ast[valueId];
-  if (call->type != NODE_CALL || call->call.length < 1) return false;
-
-  AstNode *callee = &node->ast[call->call.callee];
-  const char *fn = callee->type == NODE_IDENTIFIER   ? callee->identifier.name
-                   : callee->type == NODE_LITERAL_ID ? callee->string.value
-                                                     : NULL;
-  if (!fn || strcmp(fn, "new") != 0) return false;
-
-  char raw[256];
-  if (!newTypeArgName(node, call->call.args[0], raw, sizeof(raw))) return false;
-  /* Buffer terpisah: newTypeNormalize(in, out) snprintf dengan in==out
-   * adalah UB (overlap) — hasil string kosong. */
-  char type[256];
-  newTypeNormalize(raw, type, sizeof(type));
-  if (strcmp(type, "Contract") != 0) return false; /* bukan Contract — jalur new biasa */
-  *handled = true;
-  /* C1: wajib anotasi. */
-  if (!annType || !*annType) {
-    addRuntimeError(error, ERR_TYPE_MISMATCH, "new Contract()",
-                    "requires a type annotation (e.g. p: number = new Contract())");
-    return false;
-  }
-
-  /* Tipe alokasi dari ANOTASI (bukan argumen 'Contract'). */
-  snprintf(type, sizeof(type), "%s", annType);
-
-  /* C2: anotasi 'T[]' → elemen 'T' (raw block, akses list[i]). */
-  if (norm) {
-    size_t len = strlen(type);
-    if (len >= 2 && !strcmp(type + len - 2, "[]")) type[len - 2] = '\0';
-  }
-
-  /* args: [Contract], [Contract, count], atau [Contract, count,
-   * elemsize]. Bentuk 3-arg = calloc custom (ukuran elemen eksplisit
-   * — blok mentah, tanpa registrasi tipe elemen). */
-  size_t count = 1;
-  if (call->call.length > 3) {
-    addRuntimeError(error, ERR_TYPE_MISMATCH, "new Contract(n)",
-                    "expects at most (count, elemsize)");
-    return false;
-  }
-  if (call->call.length == 3) {
-    InterpreterResult r1 = interpretNode(node, call->call.args[1], env, error);
-    if (r1.flow != FLOW_NORMAL) return false;
-    InterpreterResult r2 = interpretNode(node, call->call.args[2], env, error);
-    if (r2.flow != FLOW_NORMAL) return false;
-    if (r1.value.type != VALUE_NUMBER || r1.value.as.number <= 0 ||
-        r2.value.type != VALUE_NUMBER || r2.value.as.number <= 0) {
-      addRuntimeError(error, ERR_TYPE_MISMATCH, "new Contract(count, elemsize)",
-                      "count and elemsize must be positive numbers");
-      return false;
-    }
-    void *handle =
-        gccalloc((size_t)r1.value.as.number, (size_t)r2.value.as.number);
-    if (!handle) {
-      addRuntimeError(error, ERR_INTERNAL, "new Contract(count, elemsize)", "out of memory");
-      return false;
-    }
-    if (out) *out = valuePtr(handle);
-    return true;
-  }
-  if (call->call.length == 2) {
-    InterpreterResult r = interpretNode(node, call->call.args[1], env, error);
-    if (r.flow != FLOW_NORMAL) return false;
-    if (r.value.type != VALUE_NUMBER || r.value.as.number <= 0) {
-      addRuntimeError(error, ERR_TYPE_MISMATCH, "new Contract(n)",
-                      "count must be a positive number");
-      return false;
-    }
-    count = (size_t)r.value.as.number;
-  }
-
-  RuntimeValue v = valueNull();
-  InterpreterResult r = contractAlloc(type, count, &v, error);
-  if (r.flow != FLOW_NORMAL) return false;
-  if (out) *out = v;
-  return true;
 }
 
 /* ==================== register ==================== */
@@ -392,8 +176,5 @@ bool memoryNewTypeName(Node *node, int valueId, char *buffer, size_t capacity) {
   char raw[256];
   if (!newTypeArgName(node, call->call.args[0], raw, sizeof(raw))) return false;
   if (buffer) newTypeNormalize(raw, buffer, capacity);
-  /* Recontract bukan tipe: realloc tidak boleh menjadi kontrak binding
-   * (`x = new Recontract(...)` tidak mencatat declared type). */
-  if (buffer && strcmp(buffer, "Recontract") == 0) return false;
   return true;
 }

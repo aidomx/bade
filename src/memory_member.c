@@ -3,7 +3,7 @@
 /* memory_member.c — member access struct pada handle ptr (baca/tulis
  * field) + string slot first-class (design/str_memory.txt). Unit hasil
  * split memory.c:
- *   memory_new.c     — new/Contract (alokasi type-driven)
+ *   memory_new.c     — new T() (alokasi type-driven)
  *   memory_index.c   — indexing VALUE_PTR (get/set interpreter+IR)
  *   memory_builtin.c — del/dupl/compare + memoryInit
  */
