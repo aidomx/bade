@@ -4,6 +4,7 @@
 extern InterpreterResult stdOsInit(Node *node, int id, RuntimeEnv *env, Error *error);
 extern InterpreterResult stdIoInit(Node *node, int id, RuntimeEnv *env, Error *error);
 extern InterpreterResult stdStringInit(Node *node, int id, RuntimeEnv *env, Error *error);
+extern InterpreterResult stdHtmlInit(Node *node, int id, RuntimeEnv *env, Error *error);
 extern InterpreterResult stdJsonInit(Node *node, int id, RuntimeEnv *env, Error *error);
 extern InterpreterResult stdThreadInit(Node *node, int id, RuntimeEnv *env, Error *error);
 extern InterpreterResult stdHttpInit(Node *node, int id, RuntimeEnv *env, Error *error);
@@ -24,7 +25,8 @@ typedef struct {
 
 static StdModuleEntry stdlib_modules[] = {{"os", stdOsInit},
                                           {"io", stdIoInit},
-                                          {"stdstring", stdStringInit},
+                                          {"strings", stdStringInit},
+                                          {"html", stdHtmlInit},
                                           {"json", stdJsonInit},
                                           {"thread", stdThreadInit},
                                           {"http", stdHttpInit},
@@ -46,6 +48,18 @@ void stdlibInit(RuntimeEnv *env) {
   semSet(env, "AWAIT", valueString("AWAIT"));
   semSet(env, "SUCCESS", valueString("SUCCESS"));
   semSet(env, "ERROR", valueString("ERROR"));
+}
+
+/* Daftar modul stdlib bawaan (untuk modhelp()). Urutan registrasi. */
+int stdlibBuiltinModuleCount(void) {
+  int n = 0;
+  while (stdlib_modules[n].name != NULL) n++;
+  return n;
+}
+
+const char *stdlibBuiltinModuleName(int index) {
+  if (index < 0 || index >= stdlibBuiltinModuleCount()) return NULL;
+  return stdlib_modules[index].name;
 }
 
 /* Get a standard module by name */

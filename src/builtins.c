@@ -151,6 +151,10 @@ extern void rupaMemoryInit(RuntimeEnv *env);
 /* memory.c — sistem memori type-driven (new/del/typed, dupl/compare) */
 extern void memoryInit(RuntimeEnv *env);
 
+/* modhelp.c — introspeksi modul stdlib (JSON pretty/compact) */
+extern InterpreterResult builtinModhelp(int argc, RuntimeValue *argv, RuntimeEnv *env,
+                                        Error *error);
+
 void builtinsInit(RuntimeEnv *env) {
   if (!env) return;
 
@@ -159,6 +163,12 @@ void builtinsInit(RuntimeEnv *env) {
   semSet(env, "isNull", valueNativeFunction("isNull", builtinIsNull, 1));
   semSet(env, "toNumber", valueNativeFunction("toNumber", builtinToNumber, 1));
   semSet(env, "toString", valueNativeFunction("toString", builtinToString, 1));
+  /* modhelp(module?, NO_PRETTY?) — info ekspor modul stdlib sebagai JSON. */
+  semSet(env, "modhelp", valueNativeFunction("modhelp", builtinModhelp, 1));
+  semSet(env, "NO_PRETTY", valueBoolean(true));
+  /* `_` — placeholder "tanpa nilai": dipakai `new Object(_, {...})` dan
+   * `app.get('/', _)` (rute halaman otomatis). Sengaja null, bukan fungsi. */
+  semSet(env, "_", valueNull());
   /* println(...) — print + newline otomatis (print_format.c). Native
    * function variadic, jadi pola print (format/stream/color) ikut. */
   printBuiltinsInit(env);

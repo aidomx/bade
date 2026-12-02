@@ -154,6 +154,60 @@ InterpreterResult stdStringReplace(int argc, RuntimeValue *argv,
   return resultNormal(out);
 }
 
+/* ==================== string.replaceAll(from, to) ==================== */
+/* Ganti SEMUA kemunculan — `replace` sengaja tetap satu kali. */
+InterpreterResult stdStringReplaceAll(int argc, RuntimeValue *argv,
+                                      RuntimeEnv *env, Error *error) {
+  const char *value;
+  (void)env;
+  if (!getRuntimeString(argc, argv, &value) || argc < 3 ||
+      argv[1].type != VALUE_STRING || !argv[1].as.string ||
+      argv[2].type != VALUE_STRING || !argv[2].as.string)
+    return stringTypeError(error, "string.replaceAll() expects three strings");
+
+  const char *from = argv[1].as.string;
+  const char *to = argv[2].as.string;
+  size_t fromLength = strlen(from), toLength = strlen(to);
+  if (fromLength == 0)
+    return resultNormal(valueString(value));
+
+  size_t valueLength = strlen(value);
+  int count = 0;
+  for (const char *p = value; (p = strstr(p, from)) != NULL; p += fromLength)
+    count++;
+  if (count == 0)
+    return resultNormal(valueString(value));
+
+  long long outLength = (long long)valueLength +
+                        (long long)count * ((long long)toLength - (long long)fromLength);
+  if (outLength < 0 || outLength > 100000000LL)
+    return stringTypeError(error, "string.replaceAll() result too large");
+
+  char *result = malloc((size_t)outLength + 1);
+  if (!result)
+    return resultNormal(valueNull());
+
+  char *out = result;
+  const char *start = value;
+  const char *p;
+  while ((p = strstr(start, from)) != NULL) {
+    size_t prefix = (size_t)(p - start);
+    memcpy(out, start, prefix);
+    out += prefix;
+    memcpy(out, to, toLength);
+    out += toLength;
+    start = p + fromLength;
+  }
+  size_t tail = strlen(start);
+  memcpy(out, start, tail);
+  out += tail;
+  *out = '\0';
+
+  RuntimeValue value_out = valueString(result);
+  free(result);
+  return resultNormal(value_out);
+}
+
 /* ==================== string.split(sep) ==================== */
 InterpreterResult stdStringSplit(int argc, RuntimeValue *argv,
                                  RuntimeEnv *env, Error *error) {
@@ -326,6 +380,7 @@ InterpreterResult stdStringInit(Node *node, int id, RuntimeEnv *env,
   addEntry(&entries, "startsWith", stdStringStartsWith, 2);
   addEntry(&entries, "endsWith", stdStringEndsWith, 2);
   addEntry(&entries, "replace", stdStringReplace, 3);
+  addEntry(&entries, "replaceAll", stdStringReplaceAll, 3);
   addEntry(&entries, "split", stdStringSplit, 2);
   addEntry(&entries, "indexOf", stdStringIndexOf, 2);
   addEntry(&entries, "repeat", stdStringRepeat, 2);

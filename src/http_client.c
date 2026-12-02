@@ -123,6 +123,15 @@ static void addEntry(struct RuntimeObjectEntry **head, const char *name, NativeF
   *head = e;
 }
 
+/* Entri non-fungsi (konstanta modul: METHODS/STATUS_CODES/maxHeaderSize). */
+static void addValueEntry(struct RuntimeObjectEntry **head, const char *name, RuntimeValue value) {
+  struct RuntimeObjectEntry *e = gccalloc(1, sizeof(*e));
+  e->key = gcstrdup(name);
+  e->value = value;
+  e->next = *head;
+  *head = e;
+}
+
 InterpreterResult stdHttpInit(Node *node, int id, RuntimeEnv *env, Error *error) {
   (void)node;
   (void)id;
@@ -131,13 +140,22 @@ InterpreterResult stdHttpInit(Node *node, int id, RuntimeEnv *env, Error *error)
   struct RuntimeObjectEntry *entries = NULL;
 
   addEntry(&entries, "server", httpServer, 1);
+  addEntry(&entries, "createServer", httpCreateServer, 0);
   addEntry(&entries, "stop", httpStop, 1);
+  addEntry(&entries, "validateHeaderName", httpValidateHeaderName, 1);
+  addEntry(&entries, "validateHeaderValue", httpValidateHeaderValue, 2);
   addEntry(&entries, "request", httpRequest, 2);
   addEntry(&entries, "get", httpGet, 1);
   addEntry(&entries, "post", httpPost, 2);
   addEntry(&entries, "put", httpPut, 2);
   addEntry(&entries, "delete", httpDelete, 1);
   addEntry(&entries, "patch", httpPatch, 2);
+
+  /* Konstanta ala Node yang bisa diterapkan di sini: daftar metode,
+   * tabel status (dipakai juga untuk status_text respons), batas header. */
+  addValueEntry(&entries, "METHODS", httpMethodsValue());
+  addValueEntry(&entries, "STATUS_CODES", httpStatusCodesValue());
+  addValueEntry(&entries, "maxHeaderSize", valueNumber(MAX_REQUEST_SIZE));
 
   return resultNormal(valueObject(entries));
 }

@@ -12,6 +12,109 @@ ServerEntry serverTable[MAX_SERVERS];
 int serverCount = 0;
 pthread_mutex_t serverMutex = PTHREAD_MUTEX_INITIALIZER;
 
+/* ==================== STATUS_CODES (sejajar http.STATUS_CODES Node) ===== */
+
+typedef struct {
+  int code;
+  const char *text;
+} HttpStatusEntry;
+
+static const HttpStatusEntry httpStatusTable[] = {
+    {100, "Continue"},
+    {101, "Switching Protocols"},
+    {102, "Processing"},
+    {103, "Early Hints"},
+    {200, "OK"},
+    {201, "Created"},
+    {202, "Accepted"},
+    {203, "Non-Authoritative Information"},
+    {204, "No Content"},
+    {205, "Reset Content"},
+    {206, "Partial Content"},
+    {207, "Multi-Status"},
+    {208, "Already Reported"},
+    {226, "IM Used"},
+    {300, "Multiple Choices"},
+    {301, "Moved Permanently"},
+    {302, "Found"},
+    {303, "See Other"},
+    {304, "Not Modified"},
+    {305, "Use Proxy"},
+    {307, "Temporary Redirect"},
+    {308, "Permanent Redirect"},
+    {400, "Bad Request"},
+    {401, "Unauthorized"},
+    {402, "Payment Required"},
+    {403, "Forbidden"},
+    {404, "Not Found"},
+    {405, "Method Not Allowed"},
+    {406, "Not Acceptable"},
+    {407, "Proxy Authentication Required"},
+    {408, "Request Timeout"},
+    {409, "Conflict"},
+    {410, "Gone"},
+    {411, "Length Required"},
+    {412, "Precondition Failed"},
+    {413, "Payload Too Large"},
+    {414, "URI Too Long"},
+    {415, "Unsupported Media Type"},
+    {416, "Range Not Satisfiable"},
+    {417, "Expectation Failed"},
+    {418, "I'm a Teapot"},
+    {421, "Misdirected Request"},
+    {422, "Unprocessable Entity"},
+    {423, "Locked"},
+    {424, "Failed Dependency"},
+    {425, "Too Early"},
+    {426, "Upgrade Required"},
+    {428, "Precondition Required"},
+    {429, "Too Many Requests"},
+    {431, "Request Header Fields Too Large"},
+    {451, "Unavailable For Legal Reasons"},
+    {500, "Internal Server Error"},
+    {501, "Not Implemented"},
+    {502, "Bad Gateway"},
+    {503, "Service Unavailable"},
+    {504, "Gateway Timeout"},
+    {505, "HTTP Version Not Supported"},
+    {506, "Variant Also Negotiates"},
+    {507, "Insufficient Storage"},
+    {508, "Loop Detected"},
+    {509, "Bandwidth Limit Exceeded"},
+    {510, "Not Extended"},
+    {511, "Network Authentication Required"},
+};
+
+static const char *httpStatusText(int code) {
+  for (size_t i = 0; i < sizeof(httpStatusTable) / sizeof(httpStatusTable[0]); i++)
+    if (httpStatusTable[i].code == code) return httpStatusTable[i].text;
+  return "Unknown";
+}
+
+/* http.STATUS_CODES — object code (string) → teks. */
+RuntimeValue httpStatusCodesValue(void) {
+  RuntimeValue codes = valueObject(NULL);
+  for (size_t i = 0; i < sizeof(httpStatusTable) / sizeof(httpStatusTable[0]); i++) {
+    char key[8];
+    snprintf(key, sizeof(key), "%d", httpStatusTable[i].code);
+    valueObjectSet(&codes, key, valueString(httpStatusTable[i].text));
+  }
+  return codes;
+}
+
+/* http.METHODS — metode yang dikenali router (subset Node METHOD yang
+ * bisa dipetakan ke route table; sisanya tidak dipakai Rupa). */
+static const char *const httpMethodNames[] = {
+    "GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "TRACE", "CONNECT",
+};
+
+RuntimeValue httpMethodsValue(void) {
+  size_t n = sizeof(httpMethodNames) / sizeof(httpMethodNames[0]);
+  RuntimeValue *items = gccalloc(n, sizeof(RuntimeValue));
+  for (size_t i = 0; i < n; i++) items[i] = valueString(httpMethodNames[i]);
+  return valueArray(items, (int)n);
+}
+
 /* ==================== HTTP Request/Response types ==================== */
 
 typedef struct {
@@ -85,6 +188,11 @@ static PendingRequest *enqueueRequest(int client_fd, int server_id, const char *
       pr->request[pr->request_len] = '\0';
       pr->response.status = 200;
       strcpy(pr->response.status_text, "OK");
+      /* body kosong harus NUL di awal: res.json()/res.send() menulis body
+       * langsung, sedangkan object `res` menyimpan snapshot valueString(
+       * body) saat dibuat — snapshot berisi sampah akan menimpa body itu. */
+      pr->response.body[0] = '\0';
+      pr->response.body_len = 0;
       strcpy(pr->response.headers_buf, "Content-Type: text/plain\r\n");
       pr->response.headers_len = (int)strlen(pr->response.headers_buf);
       pendingCount++;
@@ -132,12 +240,21 @@ static void parseRequest(const char *raw, HttpRequest *req) {
   }
 }
 
+/* Validasi header (didefinisikan di bawah, dipakai res.setHeader). */
+static bool headerNameValid(const char *name);
+static bool headerValueValid(const char *value);
+
 /* ==================== res.setHeader(key, value) ==================== */
 static InterpreterResult resSetHeader(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
   (void)env;
   (void)error;
   if (argc < 2 || argv[0].type != VALUE_STRING || argv[1].type != VALUE_STRING)
     return resultFlow(FLOW_ERROR, valueString("res.setHeader() expects two strings"));
+  if (!headerNameValid(argv[0].as.string))
+    return resultFlow(FLOW_ERROR, valueString("res.setHeader(): nama header tidak valid"));
+  if (!headerValueValid(argv[1].as.string))
+    return resultFlow(
+        FLOW_ERROR, valueString("res.setHeader(): nilai header tidak boleh berisi CR/LF"));
 
   PendingRequest *pr = currentPendingRequest;
   if (!pr) return resultFlow(FLOW_ERROR, valueString("No active response"));
@@ -188,8 +305,29 @@ static InterpreterResult resJson(int argc, RuntimeValue *argv, RuntimeEnv *env, 
   return resultNormal(valueNull());
 }
 
+/* ==================== res.send(body?) ==================== */
+
+/* Opsional — respons memang sudah dikirim otomatis setelah handler
+ * selesai. Argumen (kalau ada) hanya mengisi body: string apa adanya,
+ * object/angka lewat res.json(). */
+static InterpreterResult resSend(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  if (argc < 1 || argv[0].type == VALUE_NULL) return resultNormal(valueNull());
+  PendingRequest *pr = currentPendingRequest;
+  if (!pr) return resultFlow(FLOW_ERROR, valueString("No active response"));
+
+  if (argv[0].type == VALUE_STRING && argv[0].as.string) {
+    HttpResponse *res = &pr->response;
+    res->body_len = (int)strlen(argv[0].as.string);
+    if (res->body_len >= MAX_RESPONSE_SIZE) res->body_len = MAX_RESPONSE_SIZE - 1;
+    memcpy(res->body, argv[0].as.string, (size_t)res->body_len);
+    res->body[res->body_len] = '\0';
+    return resultNormal(valueNull());
+  }
+  return resJson(1, argv, env, error);
+}
+
 /* ==================== Build response string ==================== */
-static int buildResponseString(HttpResponse *res, char *buf, int bufsize) {
+static int buildResponseString(HttpResponse *res, char *buf, int bufsize, bool head_only) {
   int header_len = res->headers_len;
   if (header_len > 0 && res->headers_buf[header_len - 2] == '\r') header_len -= 2;
 
@@ -203,10 +341,377 @@ static int buildResponseString(HttpResponse *res, char *buf, int bufsize) {
 
   if (len + res->body_len >= bufsize) res->body_len = bufsize - len - 1;
 
+  /* HEAD: header saja, Content-Length tetap panjang body sebenarnya. */
+  if (head_only) {
+    buf[len] = '\0';
+    return len;
+  }
+
   memcpy(buf + len, res->body, res->body_len);
   len += res->body_len;
   buf[len] = '\0';
   return len;
+}
+
+/* ==================== Route table (http.createServer) ==================== */
+
+#define MAX_ROUTES 48
+#define MAX_ROUTE_PATH 256
+
+typedef struct {
+  char method[8];
+  char path[MAX_ROUTE_PATH];
+  RuntimeValue handler; /* valueNull() = rute halaman otomatis (`_`) */
+  bool used;
+} HttpRoute;
+
+/* Mount statis: prefix URL → direktori. Dicoba setelah route tidak cocok. */
+#define MAX_STATIC_MOUNTS 8
+typedef struct {
+  char prefix[MAX_ROUTE_PATH];
+  char dir[PATH_MAX];
+  bool used;
+} HttpStaticMount;
+static HttpStaticMount staticMounts[MAX_STATIC_MOUNTS];
+static int staticMountCount = 0;
+
+/* Handler 404 kustom — valueNull bila tidak di-set. */
+static bool hasNotFoundHandler = false;
+static RuntimeValue notFoundHandler;
+
+static HttpRoute routeTable[MAX_ROUTES];
+static int routeCount = 0;
+static int appServerId = -1; /* server id milik app; -1 = belum dibuat */
+static bool appListenBlocking = true; /* false = mode runner dev (reload) */
+static bool pendingQueueReady = false;
+
+/* Path route selalu "/..." tanpa slash penutup (kecuali root). */
+static void routeNormalizePath(const char *in, char *out, size_t cap) {
+  snprintf(out, cap, "%s", (in && in[0]) ? in : "/");
+  size_t n = strlen(out);
+  while (n > 1 && out[n - 1] == '/') out[--n] = '\0';
+}
+
+static bool routePathEquals(const char *a, const char *b) {
+  char na[MAX_ROUTE_PATH], nb[MAX_ROUTE_PATH];
+  routeNormalizePath(a, na, sizeof(na));
+  routeNormalizePath(b, nb, sizeof(nb));
+  return strcmp(na, nb) == 0;
+}
+
+/* True bila pattern punya segmen dinamis (`/card/:id`). */
+static bool routeHasParam(const char *path) { return path && strchr(path, ':') != NULL; }
+
+/* Nama parameter sah: [A-Za-z_][A-Za-z0-9_]* (pola sama dengan identifier). */
+static bool routeParamNameValid(const char *name, size_t len) {
+  if (len == 0 || !(isalpha((unsigned char)name[0]) || name[0] == '_')) return false;
+  for (size_t i = 1; i < len; i++)
+    if (!(isalnum((unsigned char)name[i]) || name[i] == '_')) return false;
+  return true;
+}
+
+/* Cocokkan pattern (`/card/:id`) dengan path request, sekaligus mengisi
+ * `params` (object) dengan nilai string tiap segmen `:nama`. Path dan
+ * pattern dibandingkan per segmen, jadi slash penutup/awal berlebih
+ * diabaikan. Nilai param TIDAK di-decode (masih percent-encoded). */
+static bool routePatternMatch(const char *pattern, const char *path, RuntimeValue *params) {
+  const char *p = pattern;
+  const char *s = path;
+
+  for (;;) {
+    while (*p == '/') p++;
+    while (*s == '/') s++;
+    if (!*p || !*s) return !*p && !*s;
+
+    const char *pe = strchr(p, '/');
+    const char *se = strchr(s, '/');
+    size_t plen = pe ? (size_t)(pe - p) : strlen(p);
+    size_t slen = se ? (size_t)(se - s) : strlen(s);
+
+    if (p[0] == ':') {
+      if (!routeParamNameValid(p + 1, plen - 1)) return false;
+      if (slen == 0 || slen >= MAX_ROUTE_PATH) return false;
+      if (params) {
+        char name[64];
+        if (plen - 1 >= sizeof(name)) return false;
+        memcpy(name, p + 1, plen - 1);
+        name[plen - 1] = '\0';
+        char value[MAX_ROUTE_PATH];
+        memcpy(value, s, slen);
+        value[slen] = '\0';
+        valueObjectSet(params, name, valueString(value));
+      }
+    } else if (plen != slen || strncmp(p, s, plen) != 0) {
+      return false;
+    }
+
+    p += plen;
+    s += slen;
+  }
+}
+
+/* Daftarkan rute; path yang sama + method sama ditimpa. Return index / -1. */
+static int routeAdd(const char *method, const char *path, RuntimeValue handler) {
+  char normalized[MAX_ROUTE_PATH];
+  routeNormalizePath(path, normalized, sizeof(normalized));
+  for (int i = 0; i < routeCount; i++)
+    if (!strcmp(routeTable[i].method, method) && !strcmp(routeTable[i].path, normalized)) {
+      routeTable[i].handler = handler;
+      return i;
+    }
+  if (routeCount >= MAX_ROUTES) return -1;
+  HttpRoute *r = &routeTable[routeCount];
+  snprintf(r->method, sizeof(r->method), "%s", method);
+  snprintf(r->path, sizeof(r->path), "%s", normalized);
+  r->handler = handler;
+  r->used = true;
+  return routeCount++;
+}
+
+/* Cari rute: exact match menang lebih dulu, lalu pattern `:param` sesuai
+ * urutan registrasi. `params` (bila tidak NULL) diisi segmen dinamis. */
+static HttpRoute *routeFind(const char *method, const char *path, RuntimeValue *params) {
+  char normalized[MAX_ROUTE_PATH];
+  routeNormalizePath(path, normalized, sizeof(normalized));
+
+  for (int i = 0; i < routeCount; i++)
+    if (routeTable[i].used && !routeHasParam(routeTable[i].path) &&
+        !strcmp(routeTable[i].method, method) && routePathEquals(routeTable[i].path, normalized))
+      return &routeTable[i];
+
+  for (int i = 0; i < routeCount; i++) {
+    if (!routeTable[i].used || !routeHasParam(routeTable[i].path) ||
+        strcmp(routeTable[i].method, method))
+      continue;
+    /* Objek sementara per kandidat: match yang gagal di segmen akhir
+     * tidak boleh meninggalkan param dari segmen sebelumnya. */
+    RuntimeValue tmp = valueObject(NULL);
+    if (routePatternMatch(routeTable[i].path, normalized, &tmp)) {
+      if (params) *params = tmp;
+      return &routeTable[i];
+    }
+  }
+  return NULL;
+}
+
+/* Ada rute (exact atau pattern) di path yang sama dengan method lain?
+ * → 405, bukan 404. */
+static bool routePathKnown(const char *path) {
+  char normalized[MAX_ROUTE_PATH];
+  routeNormalizePath(path, normalized, sizeof(normalized));
+  for (int i = 0; i < routeCount; i++) {
+    if (!routeTable[i].used) continue;
+    if (routeHasParam(routeTable[i].path)) {
+      if (routePatternMatch(routeTable[i].path, normalized, NULL)) return true;
+    } else if (routePathEquals(routeTable[i].path, normalized)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* ==================== Request / response objects ==================== */
+
+static RuntimeValue httpBuildReqObject(HttpRequest *req) {
+  RuntimeValue obj = valueObject(NULL);
+  valueObjectSet(&obj, "method", valueString(req->method));
+  valueObjectSet(&obj, "path", valueString(req->path));
+  valueObjectSet(&obj, "headers", valueString(req->headers));
+  valueObjectSet(&obj, "body", valueString(req->body));
+  /* Diisi routeFind bila rute punya `:param`; kosong untuk rute biasa. */
+  valueObjectSet(&obj, "params", valueObject(NULL));
+  return obj;
+}
+
+static RuntimeValue httpBuildResObject(HttpResponse *res) {
+  RuntimeValue obj = valueObject(NULL);
+  valueObjectSet(&obj, "status", valueNumber(res->status));
+  valueObjectSet(&obj, "body", valueString(res->body));
+  valueObjectSet(&obj, "setHeader", valueNativeFunction("setHeader", resSetHeader, 2));
+  valueObjectSet(&obj, "json", valueNativeFunction("json", resJson, 1));
+  valueObjectSet(&obj, "send", valueNativeFunction("send", resSend, 1));
+  return obj;
+}
+
+/* `res.body = ...` / `res.status = ...` menulis ke entry list object yang
+ * SHARED (RuntimeValue disalin by value), jadi salinan `res` di sini ikut
+ * berubah. Dulu hanya dibaca bila handler `return res`; sekarang selalu —
+ * itu yang membuat `main(req, res)` bisa mengisi respons tanpa return. */
+static void httpApplyResFields(RuntimeValue res_val, HttpResponse *res) {
+  if (res_val.type != VALUE_OBJECT) return;
+
+  RuntimeValue status_val;
+  if (valueObjectGet(res_val, "status", &status_val) && status_val.type == VALUE_NUMBER) {
+    int code = (int)status_val.as.number;
+    if (code > 0 && code <= 999) {
+      res->status = code;
+      snprintf(res->status_text, sizeof(res->status_text), "%s", httpStatusText(code));
+    }
+  }
+
+  RuntimeValue body_val;
+  if (valueObjectGet(res_val, "body", &body_val) && body_val.type == VALUE_STRING &&
+      body_val.as.string && body_val.as.string[0] != '\0') {
+    res->body_len = (int)strlen(body_val.as.string);
+    if (res->body_len >= MAX_RESPONSE_SIZE) res->body_len = MAX_RESPONSE_SIZE - 1;
+    memcpy(res->body, body_val.as.string, res->body_len);
+    res->body[res->body_len] = '\0';
+  }
+}
+
+/* Panggil handler rupa dengan (req, res): native atau fungsi user. Param
+ * fungsi opsional — () / (req) / (req, res) semuanya sah. */
+static InterpreterResult httpCallHandler(RuntimeValue handler, RuntimeValue req_val,
+                                         RuntimeValue res_val) {
+  if (handler.type == VALUE_NATIVE_FUNCTION && handler.as.nativeFunc) {
+    RuntimeValue args[] = {req_val, res_val};
+    return handler.as.nativeFunc->func(2, args, NULL, NULL);
+  }
+  if (handler.type != VALUE_FUNCTION || !handler.as.function) return resultNormal(valueNull());
+
+  RuntimeFunction *fn = handler.as.function;
+  RuntimeEnv *local = semCreateEnv(fn->closure);
+  if (!local) return resultNormal(valueNull());
+
+  for (int pi = 0; pi < fn->paramLength && pi < 2; pi++) {
+    const char *pname = NULL;
+    int idx = fn->params[pi];
+    if (idx >= 0 && idx < fn->node->length) {
+      AstNode *pn = &fn->node->ast[idx];
+      if (pn->type == NODE_IDENTIFIER)
+        pname = pn->identifier.name;
+      else if (pn->type == NODE_LITERAL_ID)
+        pname = pn->string.value;
+    }
+    if (pname) semSet(local, pname, pi == 0 ? req_val : res_val);
+  }
+
+  InterpreterResult result = interpretNode(fn->node, fn->body, local, NULL);
+  if (result.flow == FLOW_RETURN) result = resultNormal(result.value);
+  return result;
+}
+
+/* Return handler boleh langsung jadi body (string) — res.body menang. */
+static void httpApplyReturnedValue(InterpreterResult r, RuntimeValue res_val, HttpResponse *res) {
+  if (r.flow != FLOW_NORMAL || r.value.type != VALUE_STRING || !r.value.as.string ||
+      !r.value.as.string[0])
+    return;
+  RuntimeValue body = valueNull();
+  if (valueObjectGet(res_val, "body", &body) && body.type == VALUE_STRING && body.as.string &&
+      body.as.string[0])
+    return;
+  res->body_len = (int)strlen(r.value.as.string);
+  if (res->body_len >= MAX_RESPONSE_SIZE) res->body_len = MAX_RESPONSE_SIZE - 1;
+  memcpy(res->body, r.value.as.string, (size_t)res->body_len);
+  res->body[res->body_len] = '\0';
+}
+
+static void httpRespondStatus(HttpResponse *res, int code, const char *content_type);
+
+/* Content-Type dari ekstensi file statis. */
+static const char *httpContentTypeFor(const char *path) {
+  const char *ext = strrchr(path, '.');
+  if (!ext) return "application/octet-stream";
+  if (!strcmp(ext, ".html") || !strcmp(ext, ".htm")) return "text/html; charset=utf-8";
+  if (!strcmp(ext, ".css")) return "text/css; charset=utf-8";
+  if (!strcmp(ext, ".js") || !strcmp(ext, ".mjs")) return "text/javascript; charset=utf-8";
+  if (!strcmp(ext, ".json") || !strcmp(ext, ".map")) return "application/json; charset=utf-8";
+  if (!strcmp(ext, ".svg")) return "image/svg+xml";
+  if (!strcmp(ext, ".png")) return "image/png";
+  if (!strcmp(ext, ".jpg") || !strcmp(ext, ".jpeg")) return "image/jpeg";
+  if (!strcmp(ext, ".gif")) return "image/gif";
+  if (!strcmp(ext, ".ico")) return "image/x-icon";
+  if (!strcmp(ext, ".woff")) return "font/woff";
+  if (!strcmp(ext, ".woff2")) return "font/woff2";
+  if (!strcmp(ext, ".txt")) return "text/plain; charset=utf-8";
+  return "application/octet-stream";
+}
+
+/* Layani file dari mount statis. Return true bila prefix cocok (termasuk
+ * 404 file hilang) — false = bukan wilayah mount, lanjut ke 404 biasa. */
+static bool httpTryStatic(const char *path, HttpResponse *res) {
+  for (int i = 0; i < staticMountCount; i++) {
+    HttpStaticMount *m = &staticMounts[i];
+    if (!m->used) continue;
+    size_t plen = strlen(m->prefix);
+    if (strncmp(path, m->prefix, plen) != 0) continue;
+    char boundary = path[plen];
+    if (m->prefix[plen - 1] != '/' && boundary != '/' && boundary != '\0') continue;
+
+    const char *rel = path + plen;
+    while (*rel == '/') rel++;
+    /* Tolak traversal dan separator Windows. */
+    if (strstr(rel, "..") || strchr(rel, '\\')) {
+      httpRespondStatus(res, 404, "text/plain; charset=utf-8");
+      return true;
+    }
+
+    char full[PATH_MAX];
+    int written = (*rel)
+                      ? snprintf(full, sizeof(full), "%s/%s", m->dir, rel)
+                      : snprintf(full, sizeof(full), "%s/index.html", m->dir);
+    if (written < 0 || written >= (int)sizeof(full)) {
+      httpRespondStatus(res, 404, "text/plain; charset=utf-8");
+      return true;
+    }
+
+    FILE *file = fopen(full, "rb");
+    if (!file) {
+      httpRespondStatus(res, 404, "text/plain; charset=utf-8");
+      return true;
+    }
+    if (fseek(file, 0, SEEK_END) != 0) {
+      fclose(file);
+      httpRespondStatus(res, 404, "text/plain; charset=utf-8");
+      return true;
+    }
+    long size = ftell(file);
+    rewind(file);
+    if (size < 0 || size >= MAX_RESPONSE_SIZE) {
+      fclose(file);
+      httpRespondStatus(res, 404, "text/plain; charset=utf-8");
+      return true;
+    }
+    size_t got = fread(res->body, 1, (size_t)size, file);
+    fclose(file);
+    res->body_len = (int)got;
+    res->body[got] = '\0';
+    res->status = 200;
+    snprintf(res->status_text, sizeof(res->status_text), "%s", httpStatusText(200));
+    res->headers_len = snprintf(res->headers_buf, MAX_RESPONSE_SIZE,
+                                "Content-Type: %s\r\n", httpContentTypeFor(full));
+    return true;
+  }
+  return false;
+}
+
+/* Respons bawaan (404/405/500) — body teks kecil. */
+static void httpRespondStatus(HttpResponse *res, int code, const char *content_type) {
+  res->status = code;
+  snprintf(res->status_text, sizeof(res->status_text), "%s", httpStatusText(code));
+  res->headers_len =
+      snprintf(res->headers_buf, MAX_RESPONSE_SIZE, "Content-Type: %s\r\n", content_type);
+  const char *body = httpStatusText(code);
+  res->body_len = (int)strlen(body);
+  memcpy(res->body, body, (size_t)res->body_len);
+  res->body[res->body_len] = '\0';
+}
+
+/* 404: handler kustom (bila ada) atau body bawaan. Status awal 404 supaya
+ * handler yang hanya mengisi body tetap menghasilkan respons 404. */
+static void httpApplyNotFound(HttpResponse *res, RuntimeValue req_val, RuntimeValue res_val) {
+  httpRespondStatus(res, 404, "text/html; charset=utf-8");
+  /* res_val dibuat saat status masih 200 (default antrean) — sinkronkan
+   * supaya httpApplyResFields tidak menimpa 404 kembali menjadi 200. */
+  valueObjectSet(&res_val, "status", valueNumber(404));
+  if (!hasNotFoundHandler) return;
+  InterpreterResult r = httpCallHandler(notFoundHandler, req_val, res_val);
+  if (r.flow == FLOW_ERROR) {
+    httpRespondStatus(res, 500, "text/plain; charset=utf-8");
+    return;
+  }
+  httpApplyResFields(res_val, res);
+  httpApplyReturnedValue(r, res_val, res);
 }
 
 /* ==================== Process a pending request (called from main thread) ==================== */
@@ -216,145 +721,68 @@ static void processRequest(PendingRequest *pr) {
   HttpRequest req;
   parseRequest(pr->request, &req);
 
+  /* Route dicocokkan tanpa query string; req.path tetap utuh. */
+  char route_path[MAX_ROUTE_PATH];
+  snprintf(route_path, sizeof(route_path), "%s", req.path);
+  char *q = strchr(route_path, '?');
+  if (q) *q = '\0';
+
   HttpResponse *res = &pr->response;
+  RuntimeValue params = valueObject(NULL);
+  RuntimeValue req_val = httpBuildReqObject(&req);
+  RuntimeValue res_val = httpBuildResObject(res);
+
+  if (server->is_app) {
+    /* App: body default HTML (view/render), bukan text/plain. */
+    res->headers_len = snprintf(res->headers_buf, MAX_RESPONSE_SIZE,
+                                "Content-Type: text/html; charset=utf-8\r\n");
+
+    HttpRoute *route = routeFind(req.method, route_path, &params);
+    if (!route && !strcmp(req.method, "HEAD")) route = routeFind("GET", route_path, &params);
+    valueObjectSet(&req_val, "params", params);
+
+    if (route) {
+      if (route->handler.type == VALUE_NULL) {
+        /* `_` — halaman otomatis: app/<path>.rp, main(req, res).
+         * Path pattern dipakai agar `/card/:id` → app/card/main.rp. */
+        if (pageRun(route->path, req_val, res_val, NULL))
+          httpApplyResFields(res_val, res);
+        else
+          httpApplyNotFound(res, req_val, res_val);
+      } else {
+        InterpreterResult r = httpCallHandler(route->handler, req_val, res_val);
+        if (r.flow == FLOW_ERROR)
+          httpRespondStatus(res, 500, "text/plain; charset=utf-8");
+        else {
+          httpApplyResFields(res_val, res);
+          httpApplyReturnedValue(r, res_val, res);
+        }
+      }
+    } else if (httpTryStatic(route_path, res)) {
+      /* File statis dari app.static(prefix, dir) — sudah mengisi respons. */
+    } else if (server->has_handler) {
+      /* createServer(listener): listener menangani semua request. */
+      InterpreterResult r = httpCallHandler(server->handler, req_val, res_val);
+      if (r.flow == FLOW_ERROR)
+        httpRespondStatus(res, 500, "text/plain; charset=utf-8");
+      else {
+        httpApplyResFields(res_val, res);
+        httpApplyReturnedValue(r, res_val, res);
+      }
+    } else if (routePathKnown(route_path)) {
+      httpRespondStatus(res, 405, "text/plain; charset=utf-8");
+    } else {
+      httpApplyNotFound(res, req_val, res_val);
+    }
+    return;
+  }
 
   if (server->has_handler) {
-    /* Build request object for Rupa */
-    struct RuntimeObjectEntry *req_entries = NULL;
-    struct RuntimeObjectEntry **req_tail = &req_entries;
-
-    struct RuntimeObjectEntry *e;
-
-    e = gccalloc(1, sizeof(*e));
-    e->key = gcstrdup("method");
-    e->value = valueString(req.method);
-    *req_tail = e;
-    req_tail = &e->next;
-
-    e = gccalloc(1, sizeof(*e));
-    e->key = gcstrdup("path");
-    e->value = valueString(req.path);
-    *req_tail = e;
-    req_tail = &e->next;
-
-    e = gccalloc(1, sizeof(*e));
-    e->key = gcstrdup("body");
-    e->value = valueString(req.body);
-    *req_tail = e;
-    req_tail = &e->next;
-
-    e = gccalloc(1, sizeof(*e));
-    e->key = gcstrdup("headers");
-    e->value = valueString(req.headers);
-    *req_tail = e;
-    req_tail = &e->next;
-
-    RuntimeValue req_val = valueObject(req_entries);
-
-    /* Build response object with setHeader and json methods */
-    struct RuntimeObjectEntry *res_entries = NULL;
-    struct RuntimeObjectEntry **res_tail = &res_entries;
-
-    e = gccalloc(1, sizeof(*e));
-    e->key = gcstrdup("status");
-    e->value = valueNumber(res->status);
-    *res_tail = e;
-    res_tail = &e->next;
-
-    e = gccalloc(1, sizeof(*e));
-    e->key = gcstrdup("body");
-    e->value = valueString(res->body);
-    *res_tail = e;
-    res_tail = &e->next;
-
-    e = gccalloc(1, sizeof(*e));
-    e->key = gcstrdup("setHeader");
-    e->value = valueNativeFunction("setHeader", resSetHeader, 2);
-    *res_tail = e;
-    res_tail = &e->next;
-
-    e = gccalloc(1, sizeof(*e));
-    e->key = gcstrdup("json");
-    e->value = valueNativeFunction("json", resJson, 1);
-    *res_tail = e;
-    res_tail = &e->next;
-
-    RuntimeValue res_val = valueObject(res_entries);
-
-    /* Call the handler — safe to call interpretNode from main thread */
-    InterpreterResult result;
-    if (server->handler.type == VALUE_NATIVE_FUNCTION && server->handler.as.nativeFunc) {
-      RuntimeValue args[] = {req_val, res_val};
-      result = server->handler.as.nativeFunc->func(2, args, NULL, NULL);
-    } else if (server->handler.type == VALUE_FUNCTION && server->handler.as.function) {
-      RuntimeFunction *fn = server->handler.as.function;
-      RuntimeEnv *local = semCreateEnv(fn->closure);
-      if (local) {
-        for (int pi = 0; pi < fn->paramLength && pi < 4; pi++) {
-          const char *pname = NULL;
-          int idx = fn->params[pi];
-          if (idx >= 0 && idx < fn->node->length) {
-            AstNode *pn = &fn->node->ast[idx];
-            if (pn->type == NODE_IDENTIFIER)
-              pname = pn->identifier.name;
-            else if (pn->type == NODE_LITERAL_ID)
-              pname = pn->string.value;
-          }
-          if (pname) {
-            RuntimeValue pv = (pi == 0) ? req_val : res_val;
-            semSet(local, pname, pv);
-          }
-        }
-        result = interpretNode(fn->node, fn->body, local, NULL);
-        if (result.flow == FLOW_RETURN) result = resultNormal(result.value);
-      } else {
-        result = resultNormal(valueNull());
-      }
-    } else {
-      result = resultNormal(valueNull());
-    }
-
-    /* Update response from handler result.
-     * Native calls (res.setHeader, res.json) modify pr->response directly.
-     * The handler's return value is a backup — update body/status from it
-     * only if the handler returned an object with those fields. */
-    if (result.flow == FLOW_NORMAL && result.value.type == VALUE_OBJECT) {
-      RuntimeValue status_val;
-      if (valueObjectGet(result.value, "status", &status_val) && status_val.type == VALUE_NUMBER) {
-        res->status = status_val.as.number;
-        switch (res->status) {
-        case 200:
-          strcpy(res->status_text, "OK");
-          break;
-        case 201:
-          strcpy(res->status_text, "Created");
-          break;
-        case 400:
-          strcpy(res->status_text, "Bad Request");
-          break;
-        case 404:
-          strcpy(res->status_text, "Not Found");
-          break;
-        case 500:
-          strcpy(res->status_text, "Internal Server Error");
-          break;
-        default:
-          strcpy(res->status_text, "OK");
-          break;
-        }
-      }
-
-      /* Only override body if the handler explicitly set it
-       * (i.e. the body differs from the empty default). */
-      RuntimeValue body_val;
-      if (valueObjectGet(result.value, "body", &body_val) && body_val.type == VALUE_STRING &&
-          body_val.as.string && body_val.as.string[0] != '\0') {
-        res->body_len = (int)strlen(body_val.as.string);
-        if (res->body_len >= MAX_RESPONSE_SIZE) res->body_len = MAX_RESPONSE_SIZE - 1;
-        memcpy(res->body, body_val.as.string, res->body_len);
-        res->body[res->body_len] = '\0';
-      }
-    }
+    InterpreterResult r = httpCallHandler(server->handler, req_val, res_val);
+    if (r.flow == FLOW_ERROR)
+      httpRespondStatus(res, 500, "text/plain; charset=utf-8");
+    else
+      httpApplyResFields(res_val, res);
   } else {
     const char *msg = "Hello from Rupa HTTP Server!";
     res->body_len = (int)strlen(msg);
@@ -367,31 +795,38 @@ static void *serverThread(void *arg) {
   int id = (int)(intptr_t)arg;
   ServerEntry *server = &serverTable[id];
 
-  struct sockaddr_in addr;
-  memset(&addr, 0, sizeof(addr));
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = INADDR_ANY;
-  addr.sin_port = htons(server->port);
+  /* app.listen() sudah bind di thread pemanggil (supaya kegagalan bind
+   * bisa dilaporkan langsung sebagai error Rupa) — di sini cukup pakai. */
+  if (server->server_fd <= 0) {
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons(server->port);
 
-  server->server_fd = socket(AF_INET, SOCK_STREAM, 0);
-  if (server->server_fd < 0) {
-    server->running = false;
-    return NULL;
-  }
+    server->server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (server->server_fd < 0) {
+      server->running = false;
+      return NULL;
+    }
 
-  int opt = 1;
-  setsockopt(server->server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    int opt = 1;
+    setsockopt(server->server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
-  if (bind(server->server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-    close(server->server_fd);
-    server->running = false;
-    return NULL;
-  }
+    if (bind(server->server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+      close(server->server_fd);
+      server->server_fd = -1;
+      server->running = false;
+      return NULL;
+    }
 
-  if (listen(server->server_fd, 10) < 0) {
-    close(server->server_fd);
-    server->running = false;
-    return NULL;
+    if (listen(server->server_fd, 10) < 0) {
+      close(server->server_fd);
+      server->server_fd = -1;
+      server->running = false;
+      return NULL;
+    }
+    server->bound = true;
   }
 
   while (server->running) {
@@ -431,10 +866,11 @@ static void *serverThread(void *arg) {
     pthread_cond_signal(&pr->response_cond);
     pthread_mutex_unlock(&pr->mutex);
 
-    /* Send response */
+    /* Send response — HEAD hanya header (Content-Length tetap benar). */
     if (pr->response_ready) {
       char response_buf[MAX_RESPONSE_SIZE];
-      int len = buildResponseString(&pr->response, response_buf, sizeof(response_buf));
+      bool head_only = strncmp(pr->request, "HEAD ", 5) == 0;
+      int len = buildResponseString(&pr->response, response_buf, sizeof(response_buf), head_only);
       send(client_fd, response_buf, len, 0);
     }
 
@@ -462,6 +898,57 @@ static void *serverThread(void *arg) {
   return NULL;
 }
 
+/* ==================== stop-all (runner reload) ==================== */
+
+/* Runner `rupa go dev` mematikan server lama sebelum mengeksekusi ulang
+ * serve.rp. Semua thread di-join dulu, baru tabel/route di-reset, supaya
+ * port bisa dipakai ulang dan route tidak menumpuk. */
+void httpStopAllServers(void) {
+  pthread_mutex_lock(&serverMutex);
+  int count = serverCount;
+  for (int i = 0; i < count; i++) {
+    ServerEntry *server = &serverTable[i];
+    if (!server->thread_started) continue;
+    server->running = false;
+    if (server->server_fd > 0) {
+      shutdown(server->server_fd, SHUT_RDWR);
+      close(server->server_fd);
+      server->server_fd = -1;
+    }
+  }
+  pthread_mutex_unlock(&serverMutex);
+
+  for (int i = 0; i < count; i++) {
+    ServerEntry *server = &serverTable[i];
+    if (server->thread_started) {
+      pthread_join(server->thread, NULL);
+      server->thread_started = false;
+    }
+  }
+
+  if (pendingQueueReady) {
+    for (int i = 0; i < MAX_PENDING; i++) {
+      pthread_mutex_destroy(&pendingQueue[i].mutex);
+      pthread_cond_destroy(&pendingQueue[i].response_cond);
+    }
+    pendingQueueReady = false;
+  }
+  pthread_mutex_lock(&queueMutex);
+  pendingCount = 0;
+  pthread_mutex_unlock(&queueMutex);
+
+  pthread_mutex_lock(&serverMutex);
+  memset(serverTable, 0, sizeof(serverTable));
+  serverCount = 0;
+  routeCount = 0;
+  staticMountCount = 0;
+  hasNotFoundHandler = false;
+  appServerId = -1;
+  pthread_mutex_unlock(&serverMutex);
+}
+
+void httpSetAppListenBlocking(bool block) { appListenBlocking = block; }
+
 /* ==================== http.server(port, handler) ==================== */
 InterpreterResult httpServer(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
   (void)env;
@@ -483,6 +970,9 @@ InterpreterResult httpServer(int argc, RuntimeValue *argv, RuntimeEnv *env, Erro
   server->port = port;
   server->running = true;
   server->has_handler = false;
+  server->is_app = false;
+  server->bound = false;
+  server->server_fd = -1;
 
   if (argc >= 2 && (argv[1].type == VALUE_NATIVE_FUNCTION || argv[1].type == VALUE_FUNCTION)) {
     server->handler = argv[1];
@@ -501,6 +991,7 @@ InterpreterResult httpServer(int argc, RuntimeValue *argv, RuntimeEnv *env, Erro
   if (pthread_create(&server->thread, NULL, serverThread, (void *)(intptr_t)id) != 0) {
     return resultFlow(FLOW_ERROR, valueString("Failed to start server thread"));
   }
+  server->thread_started = true;
 
   /* The server thread owns request processing. Do not enter a blocking
    * event loop here: callers must be able to continue to thread.sleep(),
@@ -538,4 +1029,311 @@ InterpreterResult httpStop(int argc, RuntimeValue *argv, RuntimeEnv *env, Error 
   }
 
   return resultNormal(valueNull());
+}
+
+/* ==================== app.listen(port, log?) ==================== */
+
+static bool serverInitPendingQueue(void) {
+  for (int i = 0; i < MAX_PENDING; i++) {
+    memset(&pendingQueue[i], 0, sizeof(PendingRequest));
+    pthread_mutex_init(&pendingQueue[i].mutex, NULL);
+    pthread_cond_init(&pendingQueue[i].response_cond, NULL);
+  }
+  pendingQueueReady = true;
+  return true;
+}
+
+/* Bind + listen di thread pemanggil (errno dipertahankan: close() bisa
+ * menimpanya), lalu loop accept di thread server. Fungsi ini MEMBLOKIR
+ * seperti Node: selesai hanya bila server berhenti. */
+static InterpreterResult appListen(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)env;
+  (void)error;
+  if (appServerId < 0)
+    return resultFlow(FLOW_ERROR,
+                      valueString("app.listen() butuh http.createServer() lebih dulu"));
+  if (argc < 1 || argv[0].type != VALUE_NUMBER)
+    return resultFlow(FLOW_ERROR, valueString("app.listen(port, log?) expects a port number"));
+
+  int port = (int)argv[0].as.number;
+  if (port < 1 || port > 65535)
+    return resultFlow(FLOW_ERROR, valueString("Invalid port number"));
+
+  ServerEntry *server = &serverTable[appServerId];
+  if (server->running)
+    return resultFlow(FLOW_ERROR, valueString("app sudah listen — server masih berjalan"));
+
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0)
+    return resultFlow(FLOW_ERROR, valueString("app.listen: socket creation failed"));
+
+  int one = 1;
+  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = INADDR_ANY;
+  addr.sin_port = htons((unsigned short)port);
+
+  if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+    int err = errno;
+    close(fd);
+    char msg[256];
+    snprintf(msg, sizeof(msg), "app.listen(%d) bind gagal: %s", port, strerror(err));
+    return resultFlow(FLOW_ERROR, valueString(msg));
+  }
+  if (listen(fd, 16) < 0) {
+    int err = errno;
+    close(fd);
+    char msg[256];
+    snprintf(msg, sizeof(msg), "app.listen(%d) listen gagal: %s", port, strerror(err));
+    return resultFlow(FLOW_ERROR, valueString(msg));
+  }
+
+  server->server_fd = fd;
+  server->port = port;
+  server->running = true;
+  server->bound = true;
+  server->is_app = true;
+  serverInitPendingQueue();
+
+  if (pthread_create(&server->thread, NULL, serverThread, (void *)(intptr_t)appServerId) != 0) {
+    close(fd);
+    server->server_fd = -1;
+    server->running = false;
+    return resultFlow(FLOW_ERROR, valueString("Failed to start server thread"));
+  }
+  server->thread_started = true;
+
+  /* Log siap (argumen ke-2): string dicetak, fungsi dipanggil tanpa argumen. */
+  if (argc >= 2) {
+    if (argv[1].type == VALUE_STRING && argv[1].as.string) {
+      printf("%s\n", argv[1].as.string);
+      fflush(stdout);
+    } else if (argv[1].type == VALUE_FUNCTION || argv[1].type == VALUE_NATIVE_FUNCTION) {
+      httpCallHandler(argv[1], valueNull(), valueNull());
+    } else if (argv[1].type != VALUE_NULL) {
+      return resultFlow(FLOW_ERROR,
+                        valueString("app.listen(port, log): log harus string atau fungsi"));
+    }
+  }
+
+  /* Blokir sampai server berhenti — pengganti thread.sleep() di script.
+   * Runner dev mematikan mode blokir supaya serve.c bisa watch/reload. */
+  if (appListenBlocking) pthread_join(server->thread, NULL);
+  return resultNormal(valueNumber(appServerId));
+}
+
+/* ==================== app.get/post/put/patch/delete/head/options ===== */
+
+static InterpreterResult appRegisterRoute(int argc, RuntimeValue *argv, const char *method,
+                                          Error *error) {
+  (void)error;
+  if (appServerId < 0)
+    return resultFlow(FLOW_ERROR,
+                      valueString("route butuh http.createServer() lebih dulu"));
+  if (argc < 1 || argv[0].type != VALUE_STRING || !argv[0].as.string)
+    return resultFlow(FLOW_ERROR, valueString("route path harus string"));
+  if (argv[0].as.string[0] != '/')
+    return resultFlow(FLOW_ERROR, valueString("route path harus diawali '/'"));
+
+  /* Handler opsional: fungsi, atau `_`/kosong = halaman otomatis. */
+  RuntimeValue handler = valueNull();
+  if (argc >= 2) {
+    if (argv[1].type == VALUE_FUNCTION || argv[1].type == VALUE_NATIVE_FUNCTION)
+      handler = argv[1];
+    else if (argv[1].type != VALUE_NULL)
+      return resultFlow(
+          FLOW_ERROR, valueString("route handler harus fungsi, `_`, atau tidak diisi"));
+  }
+
+  if (routeAdd(method, argv[0].as.string, handler) < 0)
+    return resultFlow(FLOW_ERROR, valueString("terlalu banyak route (maks 48)"));
+  return resultNormal(valueNull());
+}
+
+static InterpreterResult appGet(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)env;
+  return appRegisterRoute(argc, argv, "GET", error);
+}
+static InterpreterResult appPost(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)env;
+  return appRegisterRoute(argc, argv, "POST", error);
+}
+static InterpreterResult appPut(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)env;
+  return appRegisterRoute(argc, argv, "PUT", error);
+}
+static InterpreterResult appPatch(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)env;
+  return appRegisterRoute(argc, argv, "PATCH", error);
+}
+static InterpreterResult appDelete(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)env;
+  return appRegisterRoute(argc, argv, "DELETE", error);
+}
+static InterpreterResult appHead(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)env;
+  return appRegisterRoute(argc, argv, "HEAD", error);
+}
+static InterpreterResult appOptions(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)env;
+  return appRegisterRoute(argc, argv, "OPTIONS", error);
+}
+
+/* app.log(msg) — cetak satu baris log server (string atau nilai lain). */
+static InterpreterResult appLog(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)env;
+  (void)error;
+  if (argc < 1 || argv[0].type == VALUE_NULL) {
+    printf("\n");
+    fflush(stdout);
+    return resultNormal(valueNull());
+  }
+  if (argv[0].type == VALUE_STRING && argv[0].as.string)
+    printf("%s\n", argv[0].as.string);
+  else if (argv[0].type == VALUE_NUMBER)
+    printf("%lld\n", argv[0].as.number);
+  else if (argv[0].type == VALUE_BOOLEAN)
+    printf("%s\n", argv[0].as.boolean ? "true" : "false");
+  else
+    printf("\n");
+  fflush(stdout);
+  return resultNormal(valueNull());
+}
+
+/* app.static(prefix, dir) — layani file di bawah URL prefix dari dir. */
+static InterpreterResult appStatic(int argc, RuntimeValue *argv, RuntimeEnv *env,
+                                   Error *error) {
+  (void)env;
+  (void)error;
+  if (appServerId < 0)
+    return resultFlow(FLOW_ERROR,
+                      valueString("app.static() butuh http.createServer() lebih dulu"));
+  if (argc < 2 || argv[0].type != VALUE_STRING || !argv[0].as.string ||
+      argv[1].type != VALUE_STRING || !argv[1].as.string)
+    return resultFlow(FLOW_ERROR, valueString("app.static(prefix, dir) expects two strings"));
+  if (argv[0].as.string[0] != '/')
+    return resultFlow(FLOW_ERROR, valueString("app.static prefix harus diawali '/'"));
+  if (staticMountCount >= MAX_STATIC_MOUNTS)
+    return resultFlow(FLOW_ERROR, valueString("terlalu banyak app.static (maks 8)"));
+
+  HttpStaticMount *m = &staticMounts[staticMountCount];
+  snprintf(m->prefix, sizeof(m->prefix), "%s", argv[0].as.string);
+  size_t plen = strlen(m->prefix);
+  while (plen > 1 && m->prefix[plen - 1] == '/')
+    m->prefix[--plen] = '\0';
+  snprintf(m->dir, sizeof(m->dir), "%s", argv[1].as.string);
+  size_t dlen = strlen(m->dir);
+  while (dlen > 1 && m->dir[dlen - 1] == '/')
+    m->dir[--dlen] = '\0';
+  if (m->dir[0] == '\0')
+    return resultFlow(FLOW_ERROR, valueString("app.static dir tidak boleh kosong"));
+  m->used = true;
+  staticMountCount++;
+  return resultNormal(valueNull());
+}
+
+/* app.notFound(handler) — handler 404 kustom; `app.notFound(null)` clear. */
+static InterpreterResult appNotFound(int argc, RuntimeValue *argv, RuntimeEnv *env,
+                                     Error *error) {
+  (void)env;
+  (void)error;
+  if (appServerId < 0)
+    return resultFlow(FLOW_ERROR,
+                      valueString("app.notFound() butuh http.createServer() lebih dulu"));
+  if (argc < 1 || argv[0].type == VALUE_NULL) {
+    hasNotFoundHandler = false;
+    notFoundHandler = valueNull();
+    return resultNormal(valueNull());
+  }
+  if (argv[0].type != VALUE_FUNCTION && argv[0].type != VALUE_NATIVE_FUNCTION)
+    return resultFlow(FLOW_ERROR, valueString("app.notFound(handler) expects a function"));
+  notFoundHandler = argv[0];
+  hasNotFoundHandler = true;
+  return resultNormal(valueNull());
+}
+
+/* ==================== http.createServer([listener]) ==================== */
+
+InterpreterResult httpCreateServer(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)env;
+  (void)error;
+  if (appServerId >= 0)
+    return resultFlow(FLOW_ERROR,
+                      valueString("http.createServer() hanya sekali per proses"));
+
+  pthread_mutex_lock(&serverMutex);
+  if (serverCount >= MAX_SERVERS) {
+    pthread_mutex_unlock(&serverMutex);
+    return resultFlow(FLOW_ERROR, valueString("Too many servers"));
+  }
+  int id = serverCount++;
+  ServerEntry *server = &serverTable[id];
+  memset(server, 0, sizeof(*server));
+  server->server_fd = -1;
+  server->running = false;
+  server->has_handler = false;
+  server->is_app = true;
+  if (argc >= 1 && (argv[0].type == VALUE_FUNCTION || argv[0].type == VALUE_NATIVE_FUNCTION)) {
+    server->handler = argv[0];
+    server->has_handler = true;
+  }
+  pthread_mutex_unlock(&serverMutex);
+  appServerId = id;
+
+  RuntimeValue app = valueObject(NULL);
+  valueObjectSet(&app, "__app", valueNumber(id));
+  valueObjectSet(&app, "get", valueNativeFunction("get", appGet, 1));
+  valueObjectSet(&app, "post", valueNativeFunction("post", appPost, 1));
+  valueObjectSet(&app, "put", valueNativeFunction("put", appPut, 1));
+  valueObjectSet(&app, "patch", valueNativeFunction("patch", appPatch, 1));
+  valueObjectSet(&app, "delete", valueNativeFunction("delete", appDelete, 1));
+  valueObjectSet(&app, "head", valueNativeFunction("head", appHead, 1));
+  valueObjectSet(&app, "options", valueNativeFunction("options", appOptions, 1));
+  valueObjectSet(&app, "static", valueNativeFunction("static", appStatic, 2));
+  valueObjectSet(&app, "notFound", valueNativeFunction("notFound", appNotFound, 1));
+  valueObjectSet(&app, "listen", valueNativeFunction("listen", appListen, 1));
+  valueObjectSet(&app, "log", valueNativeFunction("log", appLog, 1));
+  return resultNormal(app);
+}
+
+/* ==================== Header validation (Node validateHeader*) ======= */
+
+/* Token RFC 7230: tidak boleh ada control/space/pemisah. */
+static bool headerNameValid(const char *name) {
+  if (!name || !*name) return false;
+  static const char *separators = "()<>@,;:\\\"/[]?={} \t";
+  for (const char *p = name; *p; p++) {
+    unsigned char c = (unsigned char)*p;
+    if (c <= 32 || c >= 127 || strchr(separators, (char)c)) return false;
+  }
+  return true;
+}
+
+/* Nilai header: tanpa CR/LF (cegah response splitting). */
+static bool headerValueValid(const char *value) {
+  if (!value) return true;
+  for (const char *p = value; *p; p++)
+    if (*p == '\r' || *p == '\n') return false;
+  return true;
+}
+
+InterpreterResult httpValidateHeaderName(int argc, RuntimeValue *argv, RuntimeEnv *env,
+                                        Error *error) {
+  (void)env;
+  (void)error;
+  if (argc < 1 || argv[0].type != VALUE_STRING) return resultNormal(valueBoolean(false));
+  return resultNormal(valueBoolean(headerNameValid(argv[0].as.string)));
+}
+
+InterpreterResult httpValidateHeaderValue(int argc, RuntimeValue *argv, RuntimeEnv *env,
+                                          Error *error) {
+  (void)env;
+  (void)error;
+  if (argc < 2 || argv[1].type != VALUE_STRING) return resultNormal(valueBoolean(false));
+  return resultNormal(
+      valueBoolean(headerNameValid(argv[0].type == VALUE_STRING ? argv[0].as.string : NULL) &&
+                   headerValueValid(argv[1].as.string)));
 }

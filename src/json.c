@@ -79,6 +79,10 @@ static void stringifyValue(RuntimeValue value, char **buffer, size_t *length,
       bool first = true;
       for (struct RuntimeObjectEntry *entry = value.as.object.entries; entry;
            entry = entry->next) {
+        /* Anchor implisit (key "") bukan field user — sejajar json.keys/
+         * json.values dan print. Tanpa ini objek hasil valueObjectSet
+         * menambah '"":null' di JSON. */
+        if (!entry->key || entry->key[0] == '\0') continue;
         if (!first)
           appendChar(buffer, length, capacity, ',');
         first = false;
