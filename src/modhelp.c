@@ -1,5 +1,9 @@
 #include <bade.h>
 
+/* Loader helpers (bade/src/loader.c) untuk modul Rupamod package. */
+const char *stdlibModuleName(int index);
+RuntimeValue stdlibLoadModule(const char *name, Error *error);
+
 /* modhelp(module?, NO_PRETTY?) — introspeksi modul stdlib bawaan.
  *
  *   modhelp()                     daftar nama modul (JSON)
@@ -212,27 +216,38 @@ static void writeModuleInfo(HelpBuf *b, const char *name, RuntimeValue module, b
 }
 
 static void writeModuleList(HelpBuf *b, bool pretty) {
-  int count = stdlibBuiltinModuleCount();
+  int builtinCount = stdlibBuiltinModuleCount();
+  int packageCount = stdlibModuleCount();
+  int total = builtinCount + packageCount;
   const char **names = NULL;
-  if (count > 0) {
-    names = malloc(sizeof(*names) * (size_t)count);
+  if (total > 0) {
+    names = malloc(sizeof(*names) * (size_t)total);
     if (!names) {
       b->ok = false;
       return;
     }
-    for (int i = 0; i < count; i++) names[i] = stdlibBuiltinModuleName(i);
-    qsort(names, (size_t)count, sizeof(*names), cmpName);
+    int n = 0;
+    for (int i = 0; i < builtinCount; i++) names[n++] = stdlibBuiltinModuleName(i);
+    for (int i = 0; i < packageCount; i++) {
+      const char *name = stdlibModuleName(i);
+      if (name) names[n++] = name;
+    }
+    total = n;
+    qsort(names, (size_t)total, sizeof(*names), cmpName);
   }
 
   hbPut(b, "{");
   if (pretty) hbPut(b, "\n  ");
   hbPut(b, "\"modules\": [");
-  for (int i = 0; i < count; i++) {
-    if (i) hbPut(b, ",");
+  int written = 0;
+  for (int i = 0; i < total; i++) {
+    if (i > 0 && strcmp(names[i], names[i - 1]) == 0) continue;
+    if (written) hbPut(b, ",");
     if (pretty) hbPut(b, "\n    ");
     hbJsonString(b, names[i]);
+    written++;
   }
-  if (pretty && count) hbPut(b, "\n  ");
+  if (pretty && written) hbPut(b, "\n  ");
   hbPut(b, "]");
   if (pretty) hbPut(b, "\n");
   hbPut(b, "}");
@@ -265,12 +280,19 @@ InterpreterResult builtinModhelp(int argc, RuntimeValue *argv, RuntimeEnv *env, 
       return resultFlow(FLOW_ERROR, valueString(msg));
     }
 
-    RuntimeValue module;
-    if (!stdlibGetModule(argv[0].as.string, &module)) {
+    const char *name = argv[0].as.string;
+    RuntimeValue module = valueNull();
+
+    /* Modul native dulu, lalu Rupamod package (fs, math, view, ...). */
+    bool found = stdlibGetModule(name, &module);
+    if (!found) {
+      module = stdlibLoadModule(name, error);
+      found = module.type == VALUE_OBJECT;
+    }
+
+    if (!found) {
       char msg[256];
-      snprintf(msg, sizeof(msg),
-               "modhelp: stdlib module '%s' not found (try modhelp())",
-               argv[0].as.string);
+      snprintf(msg, sizeof(msg), "modhelp: module '%s' not found (try modhelp())", name);
       if (error)
         addError(error, (ErrorInfo){.code = "ModuleError",
                                     .message = msg,
@@ -280,7 +302,7 @@ InterpreterResult builtinModhelp(int argc, RuntimeValue *argv, RuntimeEnv *env, 
       return resultFlow(FLOW_ERROR, valueString(msg));
     }
 
-    writeModuleInfo(&out, argv[0].as.string, module, pretty);
+    writeModuleInfo(&out, name, module, pretty);
   }
 
   if (!out.ok) {

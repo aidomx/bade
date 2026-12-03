@@ -1,4 +1,10 @@
 #include <bade.h>
+
+/* Internal core loader (core/src/compiler/interpreter/modules/loader.c).
+ * bade tidak meng-include header internal core; cukup deklarasikan entry
+ * point yang dipakai wrapper stdlibLoadModule di bawah. */
+RuntimeValue loadModuleFileError(const char *module_path, bool require_export, Error *error);
+
 /* Maximum number of external stdlib modules */
 #define MAX_STDLIB_MODULES 64
 
@@ -461,6 +467,23 @@ const char *stdlibFindNamespace(const char *name) {
  */
 int stdlibModuleCount(void) {
   return stdlibCacheCount;
+}
+
+/**
+ * Nama modul cache ke-index (untuk modhelp()).
+ */
+const char *stdlibModuleName(int index) {
+  if (index < 0 || index >= stdlibCacheCount) return NULL;
+  return stdlibCache[index].name;
+}
+
+/**
+ * Muat modul Rupamod package dari cache loader.
+ */
+RuntimeValue stdlibLoadModule(const char *name, Error *error) {
+  const char *path = stdlibFindModule(name);
+  if (!path) return valueNull();
+  return loadModuleFileError(path, false, error);
 }
 
 /**
