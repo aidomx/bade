@@ -250,7 +250,10 @@ InterpreterResult stdStringSplit(int argc, RuntimeValue *argv,
   return resultNormal(valueArray(items, n));
 }
 
-/* ==================== string.indexOf(sub) ==================== */
+/* ==================== string.indexOf(sub, from?) ==================== */
+/* `from` opsional: mulai pencarian pada offset itu. Scanner template
+ * (view engine) butuh ini — tanpa offset, tiap iterasi harus meng-copy
+ * sisa string hanya untuk membuang prefix (O(n^2) byte + sampah). */
 InterpreterResult stdStringIndexOf(int argc, RuntimeValue *argv,
                                    RuntimeEnv *env, Error *error) {
   const char *value;
@@ -259,11 +262,72 @@ InterpreterResult stdStringIndexOf(int argc, RuntimeValue *argv,
       argv[1].type != VALUE_STRING || !argv[1].as.string)
     return stringTypeError(error, "string.indexOf() expects a string");
 
-  if (argv[1].as.string[0] == '\0')
-    return resultNormal(valueNumber(0));
+  int length = (int)strlen(value);
+  int from = 0;
+  if (argc >= 3 && argv[2].type == VALUE_NUMBER)
+    from = (int)argv[2].as.number;
+  if (from < 0)
+    from = 0;
+  if (from > length)
+    return resultNormal(valueNumber(-1));
 
-  const char *found = strstr(value, argv[1].as.string);
+  if (argv[1].as.string[0] == '\0')
+    return resultNormal(valueNumber(from));
+
+  const char *found = strstr(value + from, argv[1].as.string);
   return resultNormal(valueNumber(found ? (int)(found - value) : -1));
+}
+
+/* ==================== strings.join(list, sep) ==================== */
+/* Gabung array string sekali alokasi. Incremental `out += part` menyalin
+ * seluruh prefix tiap langkah (O(n^2) byte) — join membuat satu buffer
+ * berukuran total sehingga render besar tidak meledak memori/waktu. */
+InterpreterResult stdStringJoin(int argc, RuntimeValue *argv,
+                                RuntimeEnv *env, Error *error) {
+  (void)env;
+  if (argc < 1 || argv[0].type != VALUE_ARRAY)
+    return stringTypeError(error, "strings.join() expects an array");
+
+  const char *sep = "";
+  if (argc >= 2) {
+    if (argv[1].type != VALUE_STRING || !argv[1].as.string)
+      return stringTypeError(error, "strings.join() separator must be a string");
+    sep = argv[1].as.string;
+  }
+
+  RuntimeValue *items = argv[0].as.array.items;
+  int count = argv[0].as.array.length;
+  size_t sepLength = strlen(sep);
+
+  size_t total = 1;
+  for (int i = 0; i < count; i++) {
+    if (items[i].type == VALUE_STRING && items[i].as.string)
+      total += strlen(items[i].as.string);
+    if (i + 1 < count)
+      total += sepLength;
+  }
+
+  char *result = malloc(total);
+  if (!result)
+    return resultNormal(valueNull());
+
+  size_t out = 0;
+  for (int i = 0; i < count; i++) {
+    if (items[i].type == VALUE_STRING && items[i].as.string) {
+      size_t n = strlen(items[i].as.string);
+      memcpy(result + out, items[i].as.string, n);
+      out += n;
+    }
+    if (i + 1 < count) {
+      memcpy(result + out, sep, sepLength);
+      out += sepLength;
+    }
+  }
+  result[out] = '\0';
+
+  RuntimeValue joined = valueString(result);
+  free(result);
+  return resultNormal(joined);
 }
 
 /* ==================== string.repeat(n) ==================== */
@@ -386,5 +450,6 @@ InterpreterResult stdStringInit(Node *node, int id, RuntimeEnv *env,
   addEntry(&entries, "repeat", stdStringRepeat, 2);
   addEntry(&entries, "reverse", stdStringReverse, 1);
   addEntry(&entries, "slice", stdStringSlice, 3);
+  addEntry(&entries, "join", stdStringJoin, 2);
   return resultNormal(valueObject(entries));
 }
