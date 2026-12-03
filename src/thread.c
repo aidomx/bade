@@ -76,6 +76,8 @@ static void *threadWrapper(void *arg) {
 
   free(tw->argv);
   free(tw);
+  /* Worker selesai: registry GC boleh disapu lagi oleh thread utama. */
+  gcsuspend(-1);
   return NULL;
 }
 
@@ -109,8 +111,12 @@ static InterpreterResult threadCreate(int argc, RuntimeValue *argv, RuntimeEnv *
   tw->argv = NULL;
   tw->entry = entry;
 
+  /* Tahan collector selama thread lain menjalankan kode Rupa: stack
+   * worker tidak discan (konservatif hanya aman untuk satu thread). */
+  gcsuspend(1);
   int rc = pthread_create(&entry->pthread, NULL, threadWrapper, tw);
   if (rc != 0) {
+    gcsuspend(-1);
     free(tw);
     return resultFlow(FLOW_ERROR, valueString("Failed to create thread"));
   }
