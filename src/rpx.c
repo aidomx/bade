@@ -7,7 +7,7 @@
 #include <strings.h>
 
 /* ==========================================================================
- * view2 — render engine native (C).
+ * rpx — render engine native (C), diakses sebagai `rupa.rpx`.
  *
  * Modul Rupa `rupamod/view` tetap memegang resource scanning (dipanggil
  * sekali saat modul dimuat), tetapi seluruh hot path render dipindah ke
@@ -1127,7 +1127,7 @@ static void viewAddEntry(struct RuntimeObjectEntry **head, const char *name, Nat
   *head = entry;
 }
 
-InterpreterResult stdView2Init(Node *node, int id, RuntimeEnv *env, Error *error) {
+InterpreterResult stdRpxInit(Node *node, int id, RuntimeEnv *env, Error *error) {
   (void)node;
   (void)id;
   (void)env;

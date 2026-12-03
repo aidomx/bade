@@ -16,8 +16,8 @@ extern InterpreterResult stdFsbaseInit(Node *node, int id, RuntimeEnv *env, Erro
 extern InterpreterResult stdSpecInit(Node *node, int id, RuntimeEnv *env, Error *error);
 extern InterpreterResult stdCollectionsInit(Node *node, int id, RuntimeEnv *env,
                                            Error *error);
-extern InterpreterResult stdView2Init(Node *node, int id, RuntimeEnv *env,
-                                     Error *error);
+extern InterpreterResult stdRpxInit(Node *node, int id, RuntimeEnv *env,
+                                    Error *error);
 
 /* Module registry */
 typedef struct {
@@ -39,7 +39,7 @@ static StdModuleEntry stdlib_modules[] = {{"os", stdOsInit},
                                           {"fsbase", stdFsbaseInit},
                                           {"spec", stdSpecInit},
                                           {"collections", stdCollectionsInit},
-                                          {"view2", stdView2Init},
+                                          {"rpx", stdRpxInit},
                                           {NULL, NULL}};
 
 /* Initialize stdlib — do NOT register modules as globals.
