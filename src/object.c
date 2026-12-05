@@ -432,11 +432,19 @@ InterpreterResult objectMemberCall(Node *node, AstNode *ast, RuntimeEnv *env,
   if (m->type == NODE_IDENTIFIER) mname = m->identifier.name;
   else if (m->type == NODE_LITERAL_ID) mname = m->string.value;
   NativeFn fn = objectMemberFn(mname);
+  bool fileMethod = false;
+  /* Handle file: f.read()/f.readLine()/f.seek()/f.write()/f.close(). */
+  if (!fn) {
+    fn = fsFileMethodFn(mname);
+    fileMethod = fn != NULL;
+  }
   if (!fn) return resultNormal(valueNull());
 
   InterpreterResult base = interpretNode(node, calleeAst->member.object, env, error);
   if (base.flow != FLOW_NORMAL) return base;
-  if (!objectIsInstance(base.value)) return resultNormal(valueNull());
+  if (!objectIsInstance(base.value) &&
+      !(fileMethod && fsIsFileHandle(base.value)))
+    return resultNormal(valueNull());
 
   *handled = true;
   int argc = 1 + ast->call.length;
@@ -454,7 +462,7 @@ InterpreterResult objectMemberCall(Node *node, AstNode *ast, RuntimeEnv *env,
     const char *ident = NULL;
     if (argAst->type == NODE_IDENTIFIER) ident = argAst->identifier.name;
     else if (argAst->type == NODE_LITERAL_ID) ident = argAst->string.value;
-    if (i == 0 && ident && strcmp(ident, "this") != 0) {
+    if (!fileMethod && i == 0 && ident && strcmp(ident, "this") != 0) {
       /* field-name sugar HANYA di posisi key (arg pertama): identifier
        * bukan variabel terdefinisi = nama field (design:
        * `people.set(name, "anggi")`). Posisi value dievaluasi normal. */
