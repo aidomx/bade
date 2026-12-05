@@ -18,6 +18,10 @@ extern InterpreterResult stdCollectionsInit(Node *node, int id, RuntimeEnv *env,
                                            Error *error);
 extern InterpreterResult stdRpxInit(Node *node, int id, RuntimeEnv *env,
                                     Error *error);
+extern InterpreterResult stdProcessInit(Node *node, int id, RuntimeEnv *env,
+                                        Error *error);
+extern InterpreterResult stdPerfInit(Node *node, int id, RuntimeEnv *env,
+                                     Error *error);
 
 /* Module registry */
 typedef struct {
@@ -40,6 +44,8 @@ static StdModuleEntry stdlib_modules[] = {{"os", stdOsInit},
                                           {"spec", stdSpecInit},
                                           {"collections", stdCollectionsInit},
                                           {"rpx", stdRpxInit},
+                                          {"process", stdProcessInit},
+                                          {"perf", stdPerfInit},
                                           {NULL, NULL}};
 
 /* Initialize stdlib — do NOT register modules as globals.
