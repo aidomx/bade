@@ -27,6 +27,22 @@ InterpreterResult stdStringLength(int argc, RuntimeValue *argv, RuntimeEnv *env,
   return resultNormal(valueNumber((int)strlen(value)));
 }
 
+/* strings.charCount(s) — jumlah code point UTF-8.
+ * `.length` adalah jumlah BYTE, sedangkan bahasa lain (JS/Python) menghitung
+ * karakter; benchmark memakai hitungan karakter supaya angka byte template
+ * sebanding dengan baseline Node. */
+InterpreterResult stdStringCharCount(int argc, RuntimeValue *argv, RuntimeEnv *env,
+                                     Error *error) {
+  const char *value;
+  (void)env;
+  if (!getRuntimeString(argc, argv, &value))
+    return stringTypeError(error, "strings.charCount() expects a string");
+  long long count = 0;
+  for (const unsigned char *p = (const unsigned char *)value; *p; p++)
+    if ((*p & 0xC0) != 0x80) count++;
+  return resultNormal(valueNumber(count));
+}
+
 InterpreterResult stdStringUpper(int argc, RuntimeValue *argv, RuntimeEnv *env,
                                  Error *error) {
   const char *value;
@@ -437,6 +453,7 @@ InterpreterResult stdStringInit(Node *node, int id, RuntimeEnv *env,
   (void)env;
   (void)error;
   addEntry(&entries, "length", stdStringLength, 1);
+  addEntry(&entries, "charCount", stdStringCharCount, 1);
   addEntry(&entries, "upper", stdStringUpper, 1);
   addEntry(&entries, "lower", stdStringLower, 1);
   addEntry(&entries, "trim", stdStringTrim, 1);
