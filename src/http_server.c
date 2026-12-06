@@ -512,12 +512,71 @@ static bool routePathKnown(const char *path) {
 
 /* ==================== Request / response objects ==================== */
 
+/* Cek header (case-insensitive) tanpa mengalokasi string baru. */
+static bool httpHeadersContain(const char *headers, const char *needle) {
+  if (!headers || !needle || !*needle) return false;
+  size_t n = strlen(needle);
+  for (const char *p = headers; *p; p++)
+    if (strncasecmp(p, needle, n) == 0) return true;
+  return false;
+}
+
+/* URL-decode application/x-www-form-urlencoded: `+` → spasi, `%XX` → byte. */
+static char *httpFormDecode(const char *src, int len) {
+  char *out = gcmall((size_t)(len > 0 ? len : 0) + 1);
+  if (!out) return NULL;
+  int w = 0;
+  for (int i = 0; i < len; i++) {
+    unsigned char c = (unsigned char)src[i];
+    if (c == '+') {
+      out[w++] = ' ';
+    } else if (c == '%' && i + 2 < len &&
+               isxdigit((unsigned char)src[i + 1]) &&
+               isxdigit((unsigned char)src[i + 2])) {
+      char hex[3] = {src[i + 1], src[i + 2], '\0'};
+      out[w++] = (char)strtol(hex, NULL, 16);
+      i += 2;
+    } else {
+      out[w++] = (char)c;
+    }
+  }
+  out[w] = '\0';
+  return out;
+}
+
+/* `req.form` — body urlencoded diurai jadi object field→nilai (string).
+ * Kosong bila body bukan application/x-www-form-urlencoded. */
+static RuntimeValue httpBuildFormObject(HttpRequest *req) {
+  RuntimeValue form = valueObject(NULL);
+  if (!req->body[0]) return form;
+  if (!httpHeadersContain(req->headers, "application/x-www-form-urlencoded"))
+    return form;
+
+  const char *p = req->body;
+  while (*p) {
+    const char *end = strchr(p, '&');
+    if (!end) end = p + strlen(p);
+    const char *eq = memchr(p, '=', (size_t)(end - p));
+    const char *keyEnd = eq ? eq : end;
+    const char *valStart = eq ? eq + 1 : end;
+
+    char *key = httpFormDecode(p, (int)(keyEnd - p));
+    char *value = httpFormDecode(valStart, (int)(end - valStart));
+    if (key && key[0]) valueObjectSet(&form, key, valueString(value ? value : ""));
+    if (!*end) break;
+    p = end + 1;
+  }
+  return form;
+}
+
 static RuntimeValue httpBuildReqObject(HttpRequest *req) {
   RuntimeValue obj = valueObject(NULL);
   valueObjectSet(&obj, "method", valueString(req->method));
   valueObjectSet(&obj, "path", valueString(req->path));
   valueObjectSet(&obj, "headers", valueString(req->headers));
   valueObjectSet(&obj, "body", valueString(req->body));
+  /* Form field urlencoded hasil decode; object kosong bila bukan form. */
+  valueObjectSet(&obj, "form", httpBuildFormObject(req));
   /* Diisi routeFind bila rute punya `:param`; kosong untuk rute biasa. */
   valueObjectSet(&obj, "params", valueObject(NULL));
   return obj;
