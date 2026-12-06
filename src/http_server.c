@@ -676,6 +676,7 @@ static const char *httpContentTypeFor(const char *path) {
   if (!strcmp(ext, ".js") || !strcmp(ext, ".mjs")) return "text/javascript; charset=utf-8";
   if (!strcmp(ext, ".json") || !strcmp(ext, ".map")) return "application/json; charset=utf-8";
   if (!strcmp(ext, ".svg")) return "image/svg+xml";
+  if (!strcmp(ext, ".webp")) return "image/webp";
   if (!strcmp(ext, ".png")) return "image/png";
   if (!strcmp(ext, ".jpg") || !strcmp(ext, ".jpeg")) return "image/jpeg";
   if (!strcmp(ext, ".gif")) return "image/gif";
