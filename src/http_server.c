@@ -809,6 +809,12 @@ static void processRequest(PendingRequest *pr) {
           httpApplyResFields(res_val, res);
         else
           httpApplyNotFound(res, req_val, res_val);
+      } else if (route->handler.type == VALUE_STRING) {
+        /* Handler string: `Login` / `Login.handlerSubmit` → app/login.rp. */
+        if (pageRunSpec(route->handler.as.string, req_val, res_val, NULL))
+          httpApplyResFields(res_val, res);
+        else
+          httpApplyNotFound(res, req_val, res_val);
       } else {
         InterpreterResult r = httpCallHandler(route->handler, req_val, res_val);
         if (r.flow == FLOW_ERROR)
@@ -1198,14 +1204,18 @@ static InterpreterResult appRegisterRoute(int argc, RuntimeValue *argv, const ch
   if (argv[0].as.string[0] != '/')
     return resultFlow(FLOW_ERROR, valueString("route path harus diawali '/'"));
 
-  /* Handler opsional: fungsi, atau `_`/kosong = halaman otomatis. */
+  /* Handler opsional: fungsi, string controller (`Login`,
+   * `Login.handlerSubmit`), atau `_`/kosong = halaman otomatis. */
   RuntimeValue handler = valueNull();
   if (argc >= 2) {
     if (argv[1].type == VALUE_FUNCTION || argv[1].type == VALUE_NATIVE_FUNCTION)
       handler = argv[1];
+    else if (argv[1].type == VALUE_STRING && argv[1].as.string && argv[1].as.string[0])
+      handler = argv[1];
     else if (argv[1].type != VALUE_NULL)
       return resultFlow(
-          FLOW_ERROR, valueString("route handler harus fungsi, `_`, atau tidak diisi"));
+          FLOW_ERROR,
+          valueString("route handler harus fungsi, string, `_`, atau tidak diisi"));
   }
 
   if (routeAdd(method, argv[0].as.string, handler) < 0)
