@@ -50,7 +50,8 @@ static RuntimeValue specPortValue(const char *s) {
 /* Helper rupa go: bangun object settings bertag dari GoSpec. */
 RuntimeValue specModuleBuild(const char *host, const char *port, const char *protocol,
                              const char *dbhost, const char *dbport, const char *dbname,
-                             const char *dbuser, const char *domain, const char *root) {
+                             const char *dbuser, const char *domain, const char *root,
+                             const char *viewEngine) {
   RuntimeValue settings = valueObject(NULL);
   valueObjectSet(&settings, "host", valueString(host ? host : "-"));
   valueObjectSet(&settings, "port", specPortValue(port));
@@ -69,6 +70,14 @@ RuntimeValue specModuleBuild(const char *host, const char *port, const char *pro
    * dipakai modul resources untuk memindai folder res. */
   const char *rootFallback = (root && *root) ? root : ".";
   valueObjectSet(&mod, "root", valueString(rootFallback));
+  /* View engine dari .spec (default "rpx"): spec.view.engine. */
+  RuntimeValue view = valueObject(NULL);
+  valueObjectSet(&view, "engine",
+                 valueString(viewEngine && *viewEngine ? viewEngine : "rpx"));
+  specTagObject(&view);
+  valueObjectSet(&mod, "view", view);
+  valueObjectSet(&mod, "viewEngine",
+                 valueString(viewEngine && *viewEngine ? viewEngine : "rpx"));
   specTagObject(&mod);
   return mod;
 }

@@ -1,5 +1,9 @@
 #include <bade.h>
 
+#include <errno.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+
 #include "rpx.h" /* fsbaseReadString — shared read helper */
 /* Primitives filesystem: read/write/append/size/isDir/exists.
  * Level tinggi (readLines, copy, move, …) ditulis dalam bahasa Rupa
@@ -289,6 +293,37 @@ static InterpreterResult fsExists(int argc, RuntimeValue *argv, RuntimeEnv *env,
   return resultNormal(valueBoolean(stat(argv[0].as.string, &st) == 0));
 }
 
+/* ==================== fsbase.mkdir(path) ==================== */
+/* mkdir -p: buat direktori beserta induknya. Path yang sudah ada dan
+ * memang direktori dianggap berhasil (idempoten, aman dipanggil ulang). */
+static int fsMkdirAll(const char *path) {
+  char buf[4096];
+  size_t len = strlen(path);
+  if (len == 0 || len >= sizeof(buf)) return -1;
+  memcpy(buf, path, len + 1);
+
+  for (size_t i = 1; i < len; i++) {
+    if (buf[i] != '/') continue;
+    buf[i] = '\0';
+    if (mkdir(buf, 0777) != 0 && errno != EEXIST) return -1;
+    buf[i] = '/';
+  }
+  if (mkdir(buf, 0777) != 0 && errno != EEXIST) return -1;
+
+  struct stat st;
+  if (stat(buf, &st) != 0 || !S_ISDIR(st.st_mode)) return -1;
+  return 0;
+}
+
+static InterpreterResult fsMkdir(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)env;
+  if (argc < 1 || argv[0].type != VALUE_STRING || !argv[0].as.string)
+    return fsError(error, "TypeError", "fsbase.mkdir() expects a string path");
+  if (fsMkdirAll(argv[0].as.string) != 0)
+    return fsError(error, "IOError", "cannot create directory");
+  return resultNormal(valueBoolean(true));
+}
+
 /* ==================== fsbase.remove(path) ==================== */
 static InterpreterResult fsRemove(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
   (void)env;
@@ -348,6 +383,7 @@ InterpreterResult stdFsbaseInit(Node *node, int id, RuntimeEnv *env, Error *erro
   addEntry(&entries, "isDir", fsIsDir, 1);
   addEntry(&entries, "exists", fsExists, 1);
   addEntry(&entries, "remove", fsRemove, 1);
+  addEntry(&entries, "mkdir", fsMkdir, 1);
 
   return resultNormal(valueObject(entries));
 }
