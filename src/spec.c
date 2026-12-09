@@ -51,7 +51,8 @@ static RuntimeValue specPortValue(const char *s) {
 RuntimeValue specModuleBuild(const char *host, const char *port, const char *protocol,
                              const char *dbhost, const char *dbport, const char *dbname,
                              const char *dbuser, const char *domain, const char *root,
-                             const char *viewEngine) {
+                             const char *viewEngine, const char *buildDest,
+                             const char *buildBase) {
   RuntimeValue settings = valueObject(NULL);
   valueObjectSet(&settings, "host", valueString(host ? host : "-"));
   valueObjectSet(&settings, "port", specPortValue(port));
@@ -78,6 +79,14 @@ RuntimeValue specModuleBuild(const char *host, const char *port, const char *pro
   valueObjectSet(&mod, "view", view);
   valueObjectSet(&mod, "viewEngine",
                  valueString(viewEngine && *viewEngine ? viewEngine : "rpx"));
+  /* Build statis: spec.build.dest (absolut) / spec.build.base. */
+  RuntimeValue build = valueObject(NULL);
+  valueObjectSet(&build, "dest",
+                 valueString(buildDest && *buildDest ? buildDest : "dist"));
+  valueObjectSet(&build, "base",
+                 valueString(buildBase && *buildBase ? buildBase : "/"));
+  specTagObject(&build);
+  valueObjectSet(&mod, "build", build);
   specTagObject(&mod);
   return mod;
 }

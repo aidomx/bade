@@ -1,5 +1,10 @@
 #include <bade.h>
 
+#include <errno.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+
 /* HTTP Server — thread-safe design.
  * Server thread: accept, recv, enqueue request, wait for response, send, close.
  * Main thread: dequeue request, call handler (interpretNode), set response.
@@ -260,8 +265,52 @@ static InterpreterResult resSetHeader(int argc, RuntimeValue *argv, RuntimeEnv *
   if (!pr) return resultFlow(FLOW_ERROR, valueString("No active response"));
 
   HttpResponse *res = &pr->response;
+  const char *name = argv[0].as.string;
+  const char *value = argv[1].as.string;
+
+  /* Header dengan nama sama diganti, bukan diduplikasi. Ini penting
+   * karena default Content-Type dipasang sebelum handler berjalan;
+   * handler yang menimpanya (mis. CSS) harus menghasilkan satu header. */
+  char line[512];
+  int lineLen = snprintf(line, sizeof(line), "%s: %s\r\n", name, value);
+  if (lineLen < 0 || lineLen >= (int)sizeof(line))
+    return resultFlow(FLOW_ERROR, valueString("Response headers too large"));
+
+  int found = -1, foundEnd = -1;
+  int pos = 0;
+  size_t nameLen = strlen(name);
+  while (pos < res->headers_len) {
+    int eol = pos;
+    while (eol < res->headers_len && res->headers_buf[eol] != '\n') eol++;
+    int lineEnd = eol < res->headers_len ? eol + 1 : eol;
+    int contentEnd = eol;
+    if (contentEnd > pos && res->headers_buf[contentEnd - 1] == '\r') contentEnd--;
+    int colon = pos;
+    while (colon < contentEnd && res->headers_buf[colon] != ':') colon++;
+    if (colon < contentEnd && (size_t)(colon - pos) == nameLen &&
+        !strncasecmp(res->headers_buf + pos, name, nameLen)) {
+      found = pos;
+      foundEnd = lineEnd;
+      break;
+    }
+    pos = lineEnd;
+  }
+
+  if (found >= 0) {
+    int oldLen = foundEnd - found;
+    int delta = lineLen - oldLen;
+    if (res->headers_len + delta >= MAX_RESPONSE_SIZE)
+      return resultFlow(FLOW_ERROR, valueString("Response headers too large"));
+    memmove(res->headers_buf + found + lineLen, res->headers_buf + foundEnd,
+            (size_t)(res->headers_len - foundEnd));
+    memcpy(res->headers_buf + found, line, (size_t)lineLen);
+    res->headers_len += delta;
+    res->headers_buf[res->headers_len] = '\0';
+    return resultNormal(valueNull());
+  }
+
   int written = snprintf(res->headers_buf + res->headers_len, MAX_RESPONSE_SIZE - res->headers_len,
-                         "%s: %s\r\n", argv[0].as.string, argv[1].as.string);
+                         "%s: %s\r\n", name, value);
   if (written < 0 || written >= (int)(MAX_RESPONSE_SIZE - res->headers_len))
     return resultFlow(FLOW_ERROR, valueString("Response headers too large"));
   res->headers_len += written;
@@ -383,6 +432,7 @@ static HttpRoute routeTable[MAX_ROUTES];
 static int routeCount = 0;
 static int appServerId = -1; /* server id milik app; -1 = belum dibuat */
 static bool appListenBlocking = true; /* false = mode runner dev (reload) */
+static bool appBuildMode = false; /* true = rupa go build: listen tidak bind */
 static bool pendingQueueReady = false;
 
 /* Path route selalu "/..." tanpa slash penutup (kecuali root). */
@@ -1015,6 +1065,418 @@ void httpStopAllServers(void) {
 
 void httpSetAppListenBlocking(bool block) { appListenBlocking = block; }
 
+/* ==================== static build (rupa go build) ==================== */
+/* `rupa go build` menjalankan serve.rp dalam mode build: app.listen tidak
+ * bind, lalu runner meng-crawl route dari "/". Setiap HTML ditulis sebagai
+ * <path>/index.html, aset (CSS/gambar) ditulis apa adanya. URL absolut
+ * same-origin di HTML diubah menjadi relatif agar hasilnya portabel di akar
+ * domain maupun subpath (mis. GitHub Pages project site). 404 memakai
+ * handler notFound dan ditulis ke 404.html (butuh base absolut). */
+
+void httpSetBuildMode(bool on) { appBuildMode = on; }
+
+bool httpHasApp(void) { return appServerId >= 0; }
+
+typedef struct {
+  char **items;
+  int count;
+  int cap;
+} BuildPaths;
+
+static bool buildPathsPush(BuildPaths *list, const char *path) {
+  if (!list || !path || path[0] != '/') return false;
+  for (int i = 0; i < list->count; i++)
+    if (!strcmp(list->items[i], path)) return false;
+  if (list->count >= list->cap) {
+    int next = list->cap ? list->cap * 2 : 64;
+    char **grown = realloc(list->items, (size_t)next * sizeof(char *));
+    if (!grown) return false;
+    list->items = grown;
+    list->cap = next;
+  }
+  size_t n = strlen(path);
+  char *copy = malloc(n + 1);
+  if (!copy) return false;
+  memcpy(copy, path, n + 1);
+  list->items[list->count++] = copy;
+  return true;
+}
+
+static void buildPathsFree(BuildPaths *list) {
+  if (!list) return;
+  for (int i = 0; i < list->count; i++) free(list->items[i]);
+  free(list->items);
+  list->items = NULL;
+  list->count = list->cap = 0;
+}
+
+/* URL absolut same-origin → path tanpa query/fragment. */
+static bool buildNormalizeUrlN(const char *in, size_t inLen, char *out, size_t cap) {
+  if (!in || inLen < 1 || in[0] != '/' || (inLen >= 2 && in[1] == '/')) return false;
+  size_t n = 0;
+  for (size_t i = 0; i < inLen; i++) {
+    char c = in[i];
+    if (c == '?' || c == '#') break;
+    if (n + 1 >= cap) return false;
+    out[n++] = c;
+  }
+  out[n] = '\0';
+  return n > 0;
+}
+
+/* URL → path file relatif terhadap dest (clean URL → <path>/index.html). */
+static bool buildOutputPath(const char *url, char *out, size_t cap) {
+  const char *p = url;
+  while (*p == '/') p++;
+  if (!*p) {
+    snprintf(out, cap, "index.html");
+    return true;
+  }
+  size_t len = strlen(p);
+  const char *last = strrchr(p, '/');
+  const char *base = last ? last + 1 : p;
+  bool has_dot = strchr(base, '.') != NULL;
+  if (p[len - 1] == '/' || !has_dot) {
+    char tmp[1024];
+    snprintf(tmp, sizeof(tmp), "%s", p);
+    size_t t = strlen(tmp);
+    while (t > 0 && tmp[t - 1] == '/') tmp[--t] = '\0';
+    if (t == 0)
+      snprintf(out, cap, "index.html");
+    else
+      snprintf(out, cap, "%s/index.html", tmp);
+  } else {
+    snprintf(out, cap, "%s", p);
+  }
+  return true;
+}
+
+/* Prefix relatif untuk HTML di outPath: "index.html" → "./",
+ * "syntax/spec/index.html" → "../../". */
+static void buildRelBase(const char *outPath, char *base, size_t cap) {
+  int slash = 0;
+  for (const char *p = outPath; *p; p++)
+    if (*p == '/') slash++;
+  if (slash == 0) {
+    snprintf(base, cap, "./");
+    return;
+  }
+  size_t used = 0;
+  for (int i = 0; i < slash && used + 4 < cap; i++) {
+    memcpy(base + used, "../", 3);
+    used += 3;
+  }
+  base[used] = '\0';
+}
+
+/* Base absolut untuk 404.html (mis. "/rupadocs/"). */
+static void buildNormalizeBase(const char *in, char *out, size_t cap) {
+  if (!in || !*in) {
+    snprintf(out, cap, "/");
+    return;
+  }
+  if (in[0] == '/')
+    snprintf(out, cap, "%s", in);
+  else
+    snprintf(out, cap, "/%s", in);
+  size_t n = strlen(out);
+  if (n == 0 || out[n - 1] != '/') {
+    if (n + 1 < cap) {
+      out[n] = '/';
+      out[n + 1] = '\0';
+    }
+  }
+}
+
+/* mkdir -p. Error diabaikan — fopen akan melaporkan kegagalan sebenarnya. */
+static void buildMkdirP(const char *path) {
+  char buf[4096];
+  snprintf(buf, sizeof(buf), "%s", path);
+  size_t len = strlen(buf);
+  for (size_t i = 1; i < len; i++) {
+    if (buf[i] != '/') continue;
+    buf[i] = '\0';
+    (void)mkdir(buf, 0777);
+    buf[i] = '/';
+  }
+  (void)mkdir(buf, 0777);
+}
+
+static bool buildWriteFile(const char *dest, const char *rel, const char *data,
+                           size_t len) {
+  char full[8192];
+  snprintf(full, sizeof(full), "%s/%s", dest, rel);
+  char dir[8192];
+  snprintf(dir, sizeof(dir), "%s", full);
+  char *slash = strrchr(dir, '/');
+  if (slash && slash != dir) {
+    *slash = '\0';
+    buildMkdirP(dir);
+  }
+  FILE *fp = fopen(full, "wb");
+  if (!fp) return false;
+  size_t written = len ? fwrite(data, 1, len, fp) : 0;
+  fclose(fp);
+  return written == len;
+}
+
+/* Ambil nilai header (case-insensitive) dari headers_buf. */
+static bool buildHeaderValue(const char *headers, const char *name, char *out,
+                             size_t cap) {
+  size_t nlen = strlen(name);
+  const char *p = headers;
+  while (p && *p) {
+    if (!strncasecmp(p, name, nlen) && p[nlen] == ':') {
+      p += nlen + 1;
+      while (*p == ' ' || *p == '\t') p++;
+      size_t n = 0;
+      while (p[n] && p[n] != '\r' && p[n] != '\n' && n + 1 < cap) {
+        out[n] = p[n];
+        n++;
+      }
+      out[n] = '\0';
+      return true;
+    }
+    const char *nl = strchr(p, '\n');
+    if (!nl) break;
+    p = nl + 1;
+  }
+  return false;
+}
+
+typedef struct {
+  char *data;
+  size_t len;
+  size_t cap;
+} BuildBuf;
+
+static bool buildBufAdd(BuildBuf *b, const char *s, size_t n) {
+  if (b->len + n + 1 > b->cap) {
+    size_t next = b->cap ? b->cap : 4096;
+    while (next < b->len + n + 1) next *= 2;
+    char *grown = realloc(b->data, next);
+    if (!grown) return false;
+    b->data = grown;
+    b->cap = next;
+  }
+  if (n) memcpy(b->data + b->len, s, n);
+  b->len += n;
+  b->data[b->len] = '\0';
+  return true;
+}
+
+/* Tulis ulang href/src absolut → relatif (base) atau absolut (404). */
+static char *buildRewriteHtml(const char *html, int len, const char *base) {
+  BuildBuf out = {0};
+  for (int i = 0; i < len;) {
+    int name = 0;
+    if (i + 5 <= len && !strncmp(html + i, "href=", 5))
+      name = 5;
+    else if (i + 4 <= len && !strncmp(html + i, "src=", 4))
+      name = 4;
+    if (!name) {
+      if (!buildBufAdd(&out, html + i, 1)) {
+        free(out.data);
+        return NULL;
+      }
+      i++;
+      continue;
+    }
+    if (!buildBufAdd(&out, html + i, (size_t)name)) {
+      free(out.data);
+      return NULL;
+    }
+    i += name;
+    if (i >= len) break;
+    char quote = html[i];
+    if (quote != '"' && quote != '\'') {
+      if (!buildBufAdd(&out, html + i, 1)) {
+        free(out.data);
+        return NULL;
+      }
+      i++;
+      continue;
+    }
+    if (!buildBufAdd(&out, &quote, 1)) {
+      free(out.data);
+      return NULL;
+    }
+    i++;
+    int start = i;
+    while (i < len && html[i] != quote) i++;
+    int vlen = i - start;
+    const char *v = html + start;
+    if (vlen > 0 && v[0] == '/' && (vlen < 2 || v[1] != '/')) {
+      if (!buildBufAdd(&out, base, strlen(base)) ||
+          !buildBufAdd(&out, v + 1, (size_t)(vlen - 1))) {
+        free(out.data);
+        return NULL;
+      }
+    } else if (!buildBufAdd(&out, v, (size_t)vlen)) {
+      free(out.data);
+      return NULL;
+    }
+    if (i < len) {
+      if (!buildBufAdd(&out, html + i, 1)) {
+        free(out.data);
+        return NULL;
+      }
+      i++;
+    }
+  }
+  if (!out.data) {
+    out.data = calloc(1, 1);
+  }
+  return out.data;
+}
+
+static void buildCollectLinks(const char *html, int len, BuildPaths *queue) {
+  for (int i = 0; i < len;) {
+    int name = 0;
+    if (i + 5 <= len && !strncmp(html + i, "href=", 5))
+      name = 5;
+    else if (i + 4 <= len && !strncmp(html + i, "src=", 4))
+      name = 4;
+    if (!name) {
+      i++;
+      continue;
+    }
+    int j = i + name;
+    if (j >= len) break;
+    char quote = html[j];
+    if (quote != '"' && quote != '\'') {
+      i = j + 1;
+      continue;
+    }
+    j++;
+    int start = j;
+    while (j < len && html[j] != quote) j++;
+    char path[1024];
+    if (buildNormalizeUrlN(html + start, (size_t)(j - start), path, sizeof(path)))
+      buildPathsPush(queue, path);
+    i = (j < len) ? j + 1 : len;
+  }
+}
+
+typedef struct {
+  int status;
+  char location[1024];
+  char content_type[128];
+  char *body;
+  int body_len;
+} BuildResponse;
+
+/* Jalankan satu request sintetis lewat dispatcher app. */
+static bool buildDispatch(const char *path, BuildResponse *out) {
+  memset(out, 0, sizeof(*out));
+  char raw[MAX_REQUEST_SIZE];
+  int n = snprintf(raw, sizeof(raw),
+                   "GET %s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                   path);
+  if (n <= 0 || n >= (int)sizeof(raw)) return false;
+
+  PendingRequest pr;
+  memset(&pr, 0, sizeof(pr));
+  pr.server_id = appServerId;
+  pr.request = raw;
+  pr.request_len = n;
+  pr.response.headers_buf = malloc(MAX_RESPONSE_SIZE);
+  pr.response.body = malloc(MAX_RESPONSE_SIZE);
+  if (!pr.response.headers_buf || !pr.response.body) {
+    free(pr.response.headers_buf);
+    free(pr.response.body);
+    return false;
+  }
+  pr.response.status = 200;
+  snprintf(pr.response.status_text, sizeof(pr.response.status_text), "%s",
+           httpStatusText(200));
+  pr.response.body[0] = '\0';
+  pr.response.body_len = 0;
+  snprintf(pr.response.headers_buf, MAX_RESPONSE_SIZE,
+           "Content-Type: text/html; charset=utf-8\r\n");
+  pr.response.headers_len = (int)strlen(pr.response.headers_buf);
+
+  currentPendingRequest = &pr;
+  processRequest(&pr);
+  currentPendingRequest = NULL;
+
+  out->status = pr.response.status;
+  out->body = pr.response.body;
+  out->body_len = pr.response.body_len;
+  if (out->body_len < 0) out->body_len = 0;
+  if (out->body_len >= MAX_RESPONSE_SIZE) out->body_len = MAX_RESPONSE_SIZE - 1;
+  out->body[out->body_len] = '\0';
+  buildHeaderValue(pr.response.headers_buf, "Location", out->location,
+                   sizeof(out->location));
+  buildHeaderValue(pr.response.headers_buf, "Content-Type", out->content_type,
+                   sizeof(out->content_type));
+  free(pr.response.headers_buf);
+  return true;
+}
+
+bool httpBuildStatic(const char *dest, const char *base404, int *pagesOut,
+                     int *assetsOut) {
+  if (pagesOut) *pagesOut = 0;
+  if (assetsOut) *assetsOut = 0;
+  if (!dest || !*dest) return false;
+  if (appServerId < 0 || !serverTable[appServerId].is_app) return false;
+
+  BuildPaths queue = {0};
+  buildPathsPush(&queue, "/");
+
+  int pages = 0, assets = 0;
+  int head = 0;
+  while (head < queue.count) {
+    const char *path = queue.items[head++];
+    BuildResponse r;
+    if (!buildDispatch(path, &r)) continue;
+
+    if (r.status >= 300 && r.status < 400 && r.location[0]) {
+      char next[1024];
+      if (buildNormalizeUrlN(r.location, strlen(r.location), next, sizeof(next)))
+        buildPathsPush(&queue, next);
+    } else if (r.status >= 200 && r.status < 300) {
+      char rel[1024];
+      if (buildOutputPath(path, rel, sizeof(rel))) {
+        if (!strncmp(r.content_type, "text/html", 9)) {
+          char base[256];
+          buildRelBase(rel, base, sizeof(base));
+          char *rewritten = buildRewriteHtml(r.body, r.body_len, base);
+          if (rewritten) {
+            if (buildWriteFile(dest, rel, rewritten, strlen(rewritten))) pages++;
+            buildCollectLinks(r.body, r.body_len, &queue);
+            free(rewritten);
+          }
+        } else if (buildWriteFile(dest, rel, r.body, (size_t)r.body_len)) {
+          assets++;
+        }
+      }
+    }
+    free(r.body);
+  }
+
+  /* 404: handler notFound (kalau ada) → dest/404.html. */
+  char base[256];
+  buildNormalizeBase(base404, base, sizeof(base));
+  BuildResponse miss;
+  if (buildDispatch("/__rupa_404__", &miss)) {
+    if (miss.status == 404 && miss.body_len > 0 &&
+        !strncmp(miss.content_type, "text/html", 9)) {
+      char *rewritten = buildRewriteHtml(miss.body, miss.body_len, base);
+      if (rewritten) {
+        buildWriteFile(dest, "404.html", rewritten, strlen(rewritten));
+        free(rewritten);
+      }
+    }
+    free(miss.body);
+  }
+
+  buildPathsFree(&queue);
+  if (pagesOut) *pagesOut = pages;
+  if (assetsOut) *assetsOut = assets;
+  return true;
+}
+
 /* ==================== http.server(port, handler) ==================== */
 InterpreterResult httpServer(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
   (void)env;
@@ -1126,6 +1588,17 @@ static InterpreterResult appListen(int argc, RuntimeValue *argv, RuntimeEnv *env
     return resultFlow(FLOW_ERROR, valueString("Invalid port number"));
 
   ServerEntry *server = &serverTable[appServerId];
+
+  /* Mode build statis: jangan bind/thread. Route table sudah cukup —
+   * httpBuildStatic() memutar request sintetis lewat processRequest. */
+  if (appBuildMode) {
+    server->port = port;
+    server->is_app = true;
+    server->running = false;
+    server->bound = false;
+    return resultNormal(valueNumber(appServerId));
+  }
+
   if (server->running)
     return resultFlow(FLOW_ERROR, valueString("app sudah listen — server masih berjalan"));
 
