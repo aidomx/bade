@@ -189,6 +189,31 @@ static void mkdirp(const char *path, mode_t mode) {
 /* Forward declaration because the embedded archive uses the same extractor. */
 static int extractArchive(const char *archivePath, const char *extractDir);
 
+/* File di disk identik dengan data embedded? Perbandingan ukuran +
+ * isi per blok. Dipakai untuk melewati tulis-ulang arsip + ekstraksi
+ * `tar` (spawn proses) pada setiap invokasi rupa — arsip embedded hanya
+ * berubah saat binary di-build ulang. */
+static bool sameEmbeddedFile(const char *path, const unsigned char *data, size_t size) {
+  FILE *f = fopen(path, "rb");
+  if (!f) return false;
+  bool same = false;
+  if (fseek(f, 0, SEEK_END) == 0 && (size_t)ftell(f) == size && fseek(f, 0, SEEK_SET) == 0) {
+    unsigned char buf[65536];
+    size_t off = 0;
+    same = true;
+    while (off < size) {
+      size_t chunk = size - off < sizeof(buf) ? size - off : sizeof(buf);
+      if (fread(buf, 1, chunk, f) != chunk || memcmp(buf, data + off, chunk) != 0) {
+        same = false;
+        break;
+      }
+      off += chunk;
+    }
+  }
+  fclose(f);
+  return same;
+}
+
 /**
  * Extract the archive embedded in the executable.
  */
@@ -198,6 +223,14 @@ static int extractEmbeddedArchive(const char *extractDir) {
 
   char archivePath[1024];
   snprintf(archivePath, sizeof(archivePath), "%s/%s", extractDir, e->name);
+
+  /* Sudah diekstraksi dari arsip yang sama: lewati tulis + tar. */
+  if (sameEmbeddedFile(archivePath, (const unsigned char *)e->data, e->size)) {
+    char extracted[1024];
+    snprintf(extracted, sizeof(extracted), "%s/extracted", extractDir);
+    if (fileExists(extracted)) return 0;
+  }
+
   mkdirp(extractDir, 0755);
 
   FILE *archive = fopen(archivePath, "wb");
