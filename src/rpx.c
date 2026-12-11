@@ -50,6 +50,7 @@ struct ViewNode {
   char *html;
   int pos;
   int end;
+  int idx; /* posisi di ViewParsed.found — dipakai saat menyusun children */
   ViewNode **children;
   int nchildren;
 
@@ -69,10 +70,6 @@ struct ViewNode {
   /* cache node dari object Rupa (key = pointer entries) */
   void *cacheKey;
   ViewNode *cacheNext;
-
-  /* object Rupa untuk hasil parse native */
-  RuntimeValue obj;
-  bool hasObj;
 };
 
 typedef struct {
@@ -837,6 +834,7 @@ static ViewParsed *viewGetParsed(const char *source) {
         node->html = viewStrndup(source + lpos, endPos - lpos);
         node->pos = (int)lpos;
         node->end = (int)endPos;
+        node->idx = nfound; /* posisi di `found` — dipakai viewBuildObjects */
         viewPushNode(&found, &nfound, &fcap, node);
       } else {
         free(name);
@@ -920,50 +918,62 @@ static void viewParsedFree(ViewParsed *p) {
 
 /* ==================== hasil parse → object Rupa ==================== */
 
-static void viewNodeEnsureObject(ViewNode *n) {
-  if (!n || n->hasObj) return;
-  RuntimeValue obj = valueObject(NULL);
-  valueObjectSet(&obj, "name", valueString(n->name ? n->name : ""));
-  valueObjectSet(&obj, "tag", valueString(n->tag ? n->tag : ""));
-  valueObjectSet(&obj, "open", valueString(n->open ? n->open : ""));
-  valueObjectSet(&obj, "body", valueString(n->body ? n->body : ""));
-  valueObjectSet(&obj, "html", valueString(n->html ? n->html : ""));
-  valueObjectSet(&obj, "pos", valueNumber(n->pos));
-  valueObjectSet(&obj, "end", valueNumber(n->end));
-  valueObjectSet(&obj, "source", valueString("inline"));
-  valueObjectSet(&obj, "children", valueArray(NULL, 0));
-  valueObjectSet(&obj, "__view_node", valuePtr(n));
-  n->obj = obj;
-  n->hasObj = true;
+/* Isi `obj` (disediakan pemanggil) dari node. Pemanggil wajib menyimpan
+ * obj di lokasi yang terlihat GC (stack/array global): ViewNode sendiri
+ * dialokasi dengan calloc, jadi collector tidak memindainya. */
+static void viewNodeFillObject(ViewNode *n, RuntimeValue *obj) {
+  if (!n || !obj) return;
+  *obj = valueObject(NULL);
+  valueObjectSet(obj, "name", valueString(n->name ? n->name : ""));
+  valueObjectSet(obj, "tag", valueString(n->tag ? n->tag : ""));
+  valueObjectSet(obj, "open", valueString(n->open ? n->open : ""));
+  valueObjectSet(obj, "body", valueString(n->body ? n->body : ""));
+  valueObjectSet(obj, "html", valueString(n->html ? n->html : ""));
+  valueObjectSet(obj, "pos", valueNumber(n->pos));
+  valueObjectSet(obj, "end", valueNumber(n->end));
+  valueObjectSet(obj, "source", valueString("inline"));
+  valueObjectSet(obj, "children", valueArray(NULL, 0));
+  valueObjectSet(obj, "__view_node", valuePtr(n));
 }
 
 static void viewBuildObjects(ViewParsed *p) {
-  for (int i = 0; i < p->nfound; i++)
-    viewNodeEnsureObject(p->found[i]);
+  if (!p) return;
+  int n = p->nfound;
+  if (n <= 0) {
+    p->array = valueArray(NULL, 0);
+    p->hasArray = true;
+    return;
+  }
 
-  for (int i = 0; i < p->nfound; i++) {
-    ViewNode *n = p->found[i];
-    int count = n->nchildren;
+  /* Array objek harus terlihat GC selama tree dibangun. Kalau objek hanya
+   * disimpan di ViewNode (malloc), collector konservatif menganggapnya
+   * sampah dan membebaskan entry/string-nya di tengah proses — lalu
+   * valueObjectSet berikutnya melakukan strcmp pada pointer mati
+   * (SEGV). `objs` adalah variabel lokal yang menunjuk blok GC, jadi
+   * stack scan me-root seluruh objek + children-nya. */
+  RuntimeValue *objs = gccalloc((size_t)n, sizeof(RuntimeValue));
+  if (!objs) {
+    p->array = valueArray(NULL, 0);
+    p->hasArray = true;
+    return;
+  }
+  for (int i = 0; i < n; i++)
+    viewNodeFillObject(p->found[i], &objs[i]);
+
+  for (int i = 0; i < n; i++) {
+    ViewNode *node = p->found[i];
+    int count = node->nchildren;
     RuntimeValue *items = NULL;
     if (count > 0) {
       items = gccalloc((size_t)count, sizeof(RuntimeValue));
       if (!items) count = 0;
     }
-    for (int j = 0; j < count; j++) {
-      viewNodeEnsureObject(n->children[j]);
-      items[j] = n->children[j]->obj;
-    }
-    valueObjectSet(&n->obj, "children", valueArray(items, count));
+    for (int j = 0; j < count; j++)
+      items[j] = objs[node->children[j]->idx];
+    valueObjectSet(&objs[i], "children", valueArray(items, count));
   }
 
-  RuntimeValue *items = NULL;
-  if (p->nfound > 0) {
-    items = gccalloc((size_t)p->nfound, sizeof(RuntimeValue));
-    if (items)
-      for (int i = 0; i < p->nfound; i++)
-        items[i] = p->found[i]->obj;
-  }
-  p->array = valueArray(items, items ? p->nfound : 0);
+  p->array = valueArray(objs, n);
   p->hasArray = true;
 }
 
