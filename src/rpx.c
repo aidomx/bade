@@ -768,28 +768,13 @@ static void viewBuildChildren(ViewNode **found, int n) {
 
 static void viewParsedFree(ViewParsed *p);
 
-static ViewParsed *viewGetParsed(const char *source) {
+/* Parse `source` ke slot yang diberikan. Tidak menyentuh cache; pemanggil
+ * mengatur umur slot (g_parsed untuk cache, lokal untuk parseFresh). */
+static bool viewParseInto(ViewParsed *p, const char *source) {
+  if (!p) return false;
   if (!source) source = "";
-  if (g_parsed.source && strcmp(g_parsed.source, source) == 0) return &g_parsed;
-
-  if (g_parsed.source) {
-    if (!g_parsed.hasArray) {
-      viewParsedFree(&g_parsed);
-    } else {
-      /* Object hasil parse bisa masih dipegang user; pointer __view_node
-       * harus tetap valid. Biarkan tree lama hidup. */
-      free(g_parsed.source);
-      g_parsed.source = NULL;
-      g_parsed.root = NULL;
-      g_parsed.found = NULL;
-      g_parsed.nfound = 0;
-      g_parsed.hasArray = false;
-      g_parsed.array = valueNull();
-    }
-  }
-
-  memset(&g_parsed, 0, sizeof(g_parsed));
-  g_parsed.source = viewStrdup(source);
+  memset(p, 0, sizeof(*p));
+  p->source = viewStrdup(source);
 
   ViewNode **found = NULL;
   int nfound = 0, fcap = 0;
@@ -865,9 +850,35 @@ static ViewParsed *viewGetParsed(const char *source) {
     }
   }
 
-  g_parsed.root = root;
-  g_parsed.found = found;
-  g_parsed.nfound = nfound;
+  p->root = root;
+  p->found = found;
+  p->nfound = nfound;
+  return true;
+}
+
+/* Cache parse single-entry (key = isi sumber). Dipakai parse/renderHtml. */
+static ViewParsed *viewGetParsed(const char *source) {
+  if (!source) source = "";
+  if (g_parsed.source && strcmp(g_parsed.source, source) == 0) return &g_parsed;
+
+  if (g_parsed.source) {
+    if (!g_parsed.hasArray) {
+      viewParsedFree(&g_parsed);
+    } else {
+      /* Objek hasil parse bisa masih dipegang user; pointer __view_node
+       * harus tetap valid. Biarkan tree lama hidup. (parseFresh tersedia
+       * untuk parse sekali-pakai yang tidak menahan tree.) */
+      free(g_parsed.source);
+      g_parsed.source = NULL;
+      g_parsed.root = NULL;
+      g_parsed.found = NULL;
+      g_parsed.nfound = 0;
+      g_parsed.hasArray = false;
+      g_parsed.array = valueNull();
+    }
+  }
+
+  if (!viewParseInto(&g_parsed, source)) return NULL;
   return &g_parsed;
 }
 
@@ -920,8 +931,12 @@ static void viewParsedFree(ViewParsed *p) {
 
 /* Isi `obj` (disediakan pemanggil) dari node. Pemanggil wajib menyimpan
  * obj di lokasi yang terlihat GC (stack/array global): ViewNode sendiri
- * dialokasi dengan calloc, jadi collector tidak memindainya. */
-static void viewNodeFillObject(ViewNode *n, RuntimeValue *obj) {
+ * dialokasi dengan calloc, jadi collector tidak memindainya.
+ *
+ * `attachNode` menambahkan properti `__view_node` — hanya boleh dipakai
+ * kalau tree node dijamin hidup selama objek dipakai (jalur cache).
+ * parseFresh membangun objek tanpa properti itu lalu membebaskan tree-nya. */
+static void viewNodeFillObject(ViewNode *n, RuntimeValue *obj, bool attachNode) {
   if (!n || !obj) return;
   *obj = valueObject(NULL);
   valueObjectSet(obj, "name", valueString(n->name ? n->name : ""));
@@ -933,10 +948,10 @@ static void viewNodeFillObject(ViewNode *n, RuntimeValue *obj) {
   valueObjectSet(obj, "end", valueNumber(n->end));
   valueObjectSet(obj, "source", valueString("inline"));
   valueObjectSet(obj, "children", valueArray(NULL, 0));
-  valueObjectSet(obj, "__view_node", valuePtr(n));
+  if (attachNode) valueObjectSet(obj, "__view_node", valuePtr(n));
 }
 
-static void viewBuildObjects(ViewParsed *p) {
+static void viewBuildObjects(ViewParsed *p, bool attachNode) {
   if (!p) return;
   int n = p->nfound;
   if (n <= 0) {
@@ -958,7 +973,7 @@ static void viewBuildObjects(ViewParsed *p) {
     return;
   }
   for (int i = 0; i < n; i++)
-    viewNodeFillObject(p->found[i], &objs[i]);
+    viewNodeFillObject(p->found[i], &objs[i], attachNode);
 
   for (int i = 0; i < n; i++) {
     ViewNode *node = p->found[i];
@@ -1121,8 +1136,30 @@ static InterpreterResult viewParseNative(int argc, RuntimeValue *argv, RuntimeEn
 
   ViewParsed *parsed = viewGetParsed(argv[0].as.string);
   if (!parsed) return resultNormal(valueArray(NULL, 0));
-  if (!parsed->hasArray) viewBuildObjects(parsed);
+  if (!parsed->hasArray) viewBuildObjects(parsed, true);
   return resultNormal(parsed->array);
+}
+
+/* Parse baru tanpa cache. Objek dibangun sebagai salinan mandiri (tanpa
+ * `__view_node`) sehingga tree ViewNode boleh langsung dibebaskan —
+ * tidak ada leak dan tidak ada pointer menggantung. Cocok untuk
+ * benchmark parse tanpa cache / parse sekali-pakai. */
+static InterpreterResult viewParseFreshNative(int argc, RuntimeValue *argv, RuntimeEnv *env,
+                                              Error *error) {
+  (void)env;
+  if (argc < 1 || argv[0].type != VALUE_STRING || !argv[0].as.string)
+    return viewTypeError(error, "parseFresh() expects (source)");
+
+  ViewParsed tmp;
+  if (!viewParseInto(&tmp, argv[0].as.string)) return resultNormal(valueArray(NULL, 0));
+  viewBuildObjects(&tmp, false);
+  RuntimeValue out = tmp.array;
+
+  /* Objek sudah punya salinan string + children sendiri. Bebaskan tree. */
+  tmp.array = valueNull();
+  tmp.hasArray = false;
+  viewParsedFree(&tmp);
+  return resultNormal(out);
 }
 
 /* ==================== module init ==================== */
@@ -1149,5 +1186,6 @@ InterpreterResult stdRpxInit(Node *node, int id, RuntimeEnv *env, Error *error) 
   viewAddEntry(&entries, "renderDocument", viewRenderDocumentNative, 2);
   viewAddEntry(&entries, "renderHtml", viewRenderHtmlNative, 2);
   viewAddEntry(&entries, "parse", viewParseNative, 1);
+  viewAddEntry(&entries, "parseFresh", viewParseFreshNative, 1);
   return resultNormal(valueObject(entries));
 }
