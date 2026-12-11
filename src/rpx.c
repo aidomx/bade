@@ -1128,6 +1128,33 @@ static InterpreterResult viewRenderHtmlNative(int argc, RuntimeValue *argv, Runt
   return resultNormal(viewFinish(&b));
 }
 
+/* Padanan `renderHtml` Node: parse + render tanpa cache. Parse ke slot
+ * lokal lalu bebaskan tree setelah render — tidak mengotori cache dan
+ * tidak meninggalkan alokasi yang menggantung. */
+static InterpreterResult viewRenderHtmlFreshNative(int argc, RuntimeValue *argv,
+                                                   RuntimeEnv *env, Error *error) {
+  (void)env;
+  if (argc < 1 || argv[0].type != VALUE_STRING || !argv[0].as.string)
+    return viewTypeError(error, "renderHtmlFresh() expects (source, slots)");
+
+  ViewParsed tmp;
+  if (!viewParseInto(&tmp, argv[0].as.string) || !tmp.root) {
+    viewParsedFree(&tmp);
+    return resultNormal(valueString(""));
+  }
+
+  viewCompile(tmp.root);
+  ViewBuf b = {.ok = true};
+  ViewScope scope;
+  viewInitScope(&scope, argc, argv, 1);
+  viewRunSegs(&b, tmp.root->bodySegs, tmp.root->nbodySegs, &scope);
+
+  tmp.hasArray = false;
+  tmp.array = valueNull();
+  viewParsedFree(&tmp);
+  return resultNormal(viewFinish(&b));
+}
+
 static InterpreterResult viewParseNative(int argc, RuntimeValue *argv, RuntimeEnv *env,
                                          Error *error) {
   (void)env;
@@ -1185,6 +1212,7 @@ InterpreterResult stdRpxInit(Node *node, int id, RuntimeEnv *env, Error *error) 
   viewAddEntry(&entries, "renderAll", viewRenderAllNative, 2);
   viewAddEntry(&entries, "renderDocument", viewRenderDocumentNative, 2);
   viewAddEntry(&entries, "renderHtml", viewRenderHtmlNative, 2);
+  viewAddEntry(&entries, "renderHtmlFresh", viewRenderHtmlFreshNative, 2);
   viewAddEntry(&entries, "parse", viewParseNative, 1);
   viewAddEntry(&entries, "parseFresh", viewParseFreshNative, 1);
   return resultNormal(valueObject(entries));
