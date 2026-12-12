@@ -148,6 +148,40 @@ extern void printBuiltinsInit(RuntimeEnv *env);
 /* rupamemory.c — sizeof, view type check, operasi blok (ccpy/cmove/cset) */
 extern void rupaMemoryInit(RuntimeEnv *env);
 
+/* ==================== _events() ==================== */
+/* Internal untuk `rupa.dom`: handler dari marker `@event:target`
+ * (mis. `@onclick:abc`) sebagai array {marker, event, handler}. */
+
+static InterpreterResult builtinEvents(int argc, RuntimeValue *argv, RuntimeEnv *env,
+                                       Error *error) {
+  (void)argc;
+  (void)argv;
+  (void)env;
+  (void)error;
+
+  int count = eventRegistryCount();
+  if (count <= 0) return resultNormal(valueArray(NULL, 0));
+
+  RuntimeValue *items = gccalloc((size_t)count, sizeof(*items));
+  if (!items) return resultNormal(valueArray(NULL, 0));
+
+  int used = 0;
+  for (int i = 0; i < count; i++) {
+    const char *marker = NULL;
+    const char *event = NULL;
+    RuntimeValue handler = valueNull();
+    if (!eventRegistryGet(i, &marker, &event, &handler)) continue;
+
+    RuntimeValue item = valueObject(NULL);
+    valueObjectSet(&item, "marker", valueString(gcstrdup(marker)));
+    valueObjectSet(&item, "event", valueString(gcstrdup(event)));
+    valueObjectSet(&item, "handler", handler);
+    items[used++] = item;
+  }
+
+  return resultNormal(valueArray(items, used));
+}
+
 /* memory.c — sistem memori type-driven (new/del/typed, dupl/compare) */
 extern void memoryInit(RuntimeEnv *env);
 
@@ -165,6 +199,8 @@ void builtinsInit(RuntimeEnv *env) {
   semSet(env, "toString", valueNativeFunction("toString", builtinToString, 1));
   /* modhelp(module?, NO_PRETTY?) — info ekspor modul stdlib sebagai JSON. */
   semSet(env, "modhelp", valueNativeFunction("modhelp", builtinModhelp, 1));
+  /* Internal: handler marker @event:target untuk rupa.dom. */
+  semSet(env, "_events", valueNativeFunction("_events", builtinEvents, 0));
   semSet(env, "NO_PRETTY", valueBoolean(true));
   /* `_` — placeholder "tanpa nilai": dipakai `new Object(_, {...})` dan
    * `app.get('/', _)` (rute halaman otomatis). Sengaja null, bukan fungsi. */

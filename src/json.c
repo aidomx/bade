@@ -35,6 +35,47 @@ static void appendChar(char **buffer, size_t *length, size_t *capacity,
   (*buffer)[*length] = '\0';
 }
 
+/* Escape isi string JSON. Selain kutip dan backslash, karakter kontrol
+ * wajib di-escape: newline/CR/tab mentah membuat JSON tidak valid dan
+ * ditolak host browser saat patch event dikirim. */
+static void appendEscaped(char **buffer, size_t *length, size_t *capacity, const char *s) {
+  if (!s) return;
+  for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+    switch (*p) {
+    case '"':
+      appendText(buffer, length, capacity, "\\\"");
+      break;
+    case '\\':
+      appendText(buffer, length, capacity, "\\\\");
+      break;
+    case '\n':
+      appendText(buffer, length, capacity, "\\n");
+      break;
+    case '\r':
+      appendText(buffer, length, capacity, "\\r");
+      break;
+    case '\t':
+      appendText(buffer, length, capacity, "\\t");
+      break;
+    case '\b':
+      appendText(buffer, length, capacity, "\\b");
+      break;
+    case '\f':
+      appendText(buffer, length, capacity, "\\f");
+      break;
+    default:
+      if (*p < 0x20) {
+        char escaped[8];
+        snprintf(escaped, sizeof(escaped), "\\u%04x", *p);
+        appendText(buffer, length, capacity, escaped);
+      } else {
+        appendChar(buffer, length, capacity, (char)*p);
+      }
+      break;
+    }
+  }
+}
+
 static void stringifyValue(RuntimeValue value, char **buffer, size_t *length,
                            size_t *capacity) {
   char number[64];
@@ -55,13 +96,7 @@ static void stringifyValue(RuntimeValue value, char **buffer, size_t *length,
     break;
   case VALUE_STRING:
     appendChar(buffer, length, capacity, '"');
-    if (value.as.string) {
-      for (const char *p = value.as.string; *p; p++) {
-        if (*p == '"' || *p == '\\')
-          appendChar(buffer, length, capacity, '\\');
-        appendChar(buffer, length, capacity, *p);
-      }
-    }
+    appendEscaped(buffer, length, capacity, value.as.string);
     appendChar(buffer, length, capacity, '"');
     break;
   case VALUE_ARRAY:
@@ -87,13 +122,7 @@ static void stringifyValue(RuntimeValue value, char **buffer, size_t *length,
           appendChar(buffer, length, capacity, ',');
         first = false;
         appendChar(buffer, length, capacity, '"');
-        if (entry->key) {
-          for (const char *p = entry->key; *p; p++) {
-            if (*p == '"' || *p == '\\')
-              appendChar(buffer, length, capacity, '\\');
-            appendChar(buffer, length, capacity, *p);
-          }
-        }
+        appendEscaped(buffer, length, capacity, entry->key);
         appendChar(buffer, length, capacity, '"');
         appendChar(buffer, length, capacity, ':');
         stringifyValue(entry->value, buffer, length, capacity);

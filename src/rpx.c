@@ -1,11 +1,5 @@
 #include <bade.h>
 
-#include <ctype.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <strings.h>
-
 /* ==========================================================================
  * rpx — render engine native (C), diakses sebagai `rupa.rpx`.
  *
@@ -132,6 +126,18 @@ static bool viewEndsWith(const char *s, const char *suffix) {
   return n >= m && strcmp(s + n - m, suffix) == 0;
 }
 
+/* `<layout>` adalah pseudo-tag akar dokumen: di .rpx ia menjadi
+ * `<!doctype html><html>…</html>`. Tanpa aturan ini tag tersebut tidak
+ * ber-marker, jadi tidak pernah terdaftar dan isinya hilang dari output. */
+static bool viewIsLayoutTagAt(const char *source, size_t lpos, size_t gpos) {
+  if (source[lpos + 1] == '/') return false; /* </layout> */
+  size_t at = lpos + 1;
+  if (at + 6 > gpos) return false;
+  if (strncasecmp(source + at, "layout", 6) != 0) return false;
+  char next = source[at + 6];
+  return next == '>' || next == ' ' || next == '\n' || next == '\t' || next == '\r' || next == '/';
+}
+
 static bool viewIsVoidTag(const char *tag) {
   static const char *const voids[] = {"area",  "base", "br",   "col",   "embed",  "hr",    "img",
                                       "input", "link", "meta", "param", "source", "track", "wbr"};
@@ -235,6 +241,28 @@ static const char *viewFindAttrStart(const char *tag, const char *pair) {
   }
   free(prefixed);
   return k;
+}
+
+/* Varian tanpa alokasi dari viewAttrValue untuk potongan tag [tag, tag+n)
+ * di dalam sumber. Aturan batas sama: atribut didahului spasi atau newline
+ * dan berbentuk name="...". Dipakai jalur parse agar tag non-marker tidak
+ * perlu disalin sama sekali. */
+static bool viewSliceAttr(const char *tag, size_t n, const char *name, const char **value,
+                          size_t *valueLen) {
+  size_t nameLen = strlen(name);
+  for (size_t i = 0; i + nameLen + 3 <= n; i++) {
+    if (tag[i] != ' ' && tag[i] != '\n') continue;
+    if (memcmp(tag + i + 1, name, nameLen) != 0) continue;
+    size_t q = i + 1 + nameLen;
+    if (q + 2 >= n || tag[q] != '=' || tag[q + 1] != '"') continue;
+    size_t start = q + 2;
+    const char *end = memchr(tag + start, '"', n - start);
+    if (!end) return false;
+    *value = tag + start;
+    *valueLen = (size_t)(end - (tag + start));
+    return true;
+  }
+  return false;
 }
 
 /* Nilai atribut name="..." ("" bila tidak ada). */
@@ -375,6 +403,20 @@ static void viewFreeSegs(ViewSeg *segs, int n) {
 
 /* ==================== compile ==================== */
 
+/* "<layout …>" → "<html …>" (atribut tetap). */
+static char *viewLayoutOpenAsHtml(const char *open) {
+  if (!open) return viewStrdup("<html>");
+  if (strncasecmp(open, "<layout", 7) != 0) return viewStrdup(open);
+  size_t len = strlen(open);
+  size_t restLen = len > 7 ? len - 7 : 0;
+  char *out = malloc(5 + restLen + 1);
+  if (!out) return viewStrdup(open);
+  memcpy(out, "<html", 5);
+  if (restLen) memcpy(out + 5, open + 7, restLen);
+  out[5 + restLen] = '\0';
+  return out;
+}
+
 static void viewCompile(ViewNode *node) {
   if (!node || node->compiled) return;
   node->compiled = true;
@@ -382,6 +424,18 @@ static void viewCompile(ViewNode *node) {
   char *withoutRepeat = viewStripAttr(node->open ? node->open : "", "repeat");
   char *open = viewStripAttr(withoutRepeat, "if");
   free(withoutRepeat);
+
+  /* `<layout>` → `<html>`: pseudo-tag akar dokumen dipetakan ke elemen
+   * html, atributnya dipertahankan. Doctype ditambahkan renderDocument. */
+  bool layoutTag = node->tag && strcasecmp(node->tag, "layout") == 0;
+  if (layoutTag) {
+    char *asHtml = viewLayoutOpenAsHtml(open);
+    free(open);
+    open = asHtml;
+    free(node->tag);
+    node->tag = viewStrdup("html");
+  }
+
   node->openSegs = viewSegments(open, &node->nopenSegs);
   free(open);
 
@@ -457,7 +511,9 @@ static bool viewObjectGetPath(RuntimeValue obj, const char *path, RuntimeValue *
     size_t segLen = (size_t)(p - start);
     bool found = false;
     for (struct RuntimeObjectEntry *e = current.as.object.entries; e; e = e->next) {
-      if (e->key && strlen(e->key) == segLen && strncmp(e->key, start, segLen) == 0) {
+      /* Cocokkan prefiks dulu (strncmp berhenti di NUL), baru pastikan key
+       * tepat sepanjang segLen — tanpa strlen penuh per entri. */
+      if (e->key && strncmp(e->key, start, segLen) == 0 && e->key[segLen] == '\0') {
         current = e->value;
         found = true;
         break;
@@ -475,26 +531,37 @@ static RuntimeValue viewResolve(ViewScope *scope, const char *path) {
 
   for (ViewScope *s = scope; s; s = s->parent) {
     if (s->repeat) {
-      if (strcmp(path, "item") == 0 || strcmp(path, "@value") == 0 || strcmp(path, "__item") == 0) {
-        if (s->hasItem && s->item.type != VALUE_NULL) return s->item;
-      } else if (strcmp(path, "@index") == 0) {
-        return valueNumber(s->index);
-      } else if (strcmp(path, "@first") == 0) {
-        return valueBoolean(s->index == 0);
-      } else if (strcmp(path, "@last") == 0) {
-        return valueBoolean(s->index == s->total - 1);
-      } else {
-        const char *rest = NULL;
-        if (strncmp(path, "item.", 5) == 0)
-          rest = path + 5;
-        else if (strncmp(path, "@value.", 7) == 0)
+      /* Nama khusus hanya mungkin diawali '@' atau '_', atau kata
+       * "item"; path biasa (mis. "title") melewati semua strcmp ini. */
+      const char *rest = NULL;
+      if (path[0] == '@') {
+        if (strcmp(path, "@value") == 0) {
+          if (s->hasItem && s->item.type != VALUE_NULL) return s->item;
+        } else if (strcmp(path, "@index") == 0) {
+          return valueNumber(s->index);
+        } else if (strcmp(path, "@first") == 0) {
+          return valueBoolean(s->index == 0);
+        } else if (strcmp(path, "@last") == 0) {
+          return valueBoolean(s->index == s->total - 1);
+        } else if (strncmp(path, "@value.", 7) == 0) {
           rest = path + 7;
-        else if (strncmp(path, "__item.", 7) == 0)
-          rest = path + 7;
-        if (rest && s->hasItem) {
-          RuntimeValue v;
-          if (viewObjectGetPath(s->item, rest, &v) && v.type != VALUE_NULL) return v;
         }
+      } else if (path[0] == '_') {
+        if (strcmp(path, "__item") == 0) {
+          if (s->hasItem && s->item.type != VALUE_NULL) return s->item;
+        } else if (strncmp(path, "__item.", 7) == 0) {
+          rest = path + 7;
+        }
+      } else {
+        if (strcmp(path, "item") == 0) {
+          if (s->hasItem && s->item.type != VALUE_NULL) return s->item;
+        } else if (strncmp(path, "item.", 5) == 0) {
+          rest = path + 5;
+        }
+      }
+      if (rest && s->hasItem) {
+        RuntimeValue v;
+        if (viewObjectGetPath(s->item, rest, &v) && v.type != VALUE_NULL) return v;
       }
     }
 
@@ -641,12 +708,24 @@ static ViewNode *viewNodeFromObject(RuntimeValue obj) {
   if (obj.type != VALUE_OBJECT) return NULL;
 
   void *key = (void *)obj.as.object.entries;
+  /* Jalur panas renderAll: elemen yang sama dipanggil berulang. */
+  static _Thread_local void *lastKey;
+  static _Thread_local ViewNode *lastNode;
+  if (key && key == lastKey) return lastNode;
+
   for (ViewNode *cached = g_objCache; cached; cached = cached->cacheNext)
-    if (cached->cacheKey == key) return cached;
+    if (cached->cacheKey == key) {
+      lastKey = key;
+      lastNode = cached;
+      return cached;
+    }
 
   RuntimeValue hidden;
-  if (valueObjectGet(obj, "__view_node", &hidden) && hidden.type == VALUE_PTR && hidden.as.ptr)
-    return (ViewNode *)hidden.as.ptr;
+  if (valueObjectGet(obj, "__view_node", &hidden) && hidden.type == VALUE_PTR && hidden.as.ptr) {
+    lastKey = key;
+    lastNode = (ViewNode *)hidden.as.ptr;
+    return lastNode;
+  }
 
   ViewNode *node = calloc(1, sizeof(*node));
   if (!node) return NULL;
@@ -789,48 +868,55 @@ static bool viewParseInto(ViewParsed *p, const char *source) {
     if (!gt) break;
     size_t gpos = (size_t)(gt - source);
 
+    /* Deteksi marker langsung di sumber: tag non-marker tidak perlu
+     * disalin ke string sementara. */
+    const char *idValue = NULL;
+    size_t idLen = 0;
+    bool hasMarker = viewSliceAttr(source + lpos, gpos - lpos + 1, "id", &idValue, &idLen) &&
+                     idLen >= 2 && idValue[0] == '@';
+    /* Akar `<layout>` terdaftar implisit sebagai marker `layout`, sehingga
+     * cukup menulis `<layout></layout>` tanpa id. */
+    bool layoutTag = viewIsLayoutTagAt(source, lpos, gpos);
+    if (!hasMarker && !layoutTag) {
+      pos = gpos + 1;
+      continue;
+    }
+
     char *tag = viewStrndup(source + lpos, gpos - lpos + 1);
     if (!tag) break;
-    char *id = viewAttrValue(tag, "id");
+    char *name = hasMarker ? viewStrndup(idValue + 1, idLen - 1) : viewStrdup("layout");
+    char *tagName = viewExtractTagName(tag);
+    bool selfClose = gpos > lpos && source[gpos - 1] == '/';
+    char *body = NULL;
+    size_t endPos = gpos + 1;
 
-    if (id[0] == '@' && id[1] != '\0') {
-      char *name = viewStrdup(id + 1);
-      char *tagName = viewExtractTagName(tag);
-      bool selfClose = gpos > lpos && source[gpos - 1] == '/';
-      char *body = NULL;
-      size_t endPos = gpos + 1;
-
-      if (!selfClose) {
-        long cl = viewMatchClose(source, tagName, gpos + 1);
-        if (cl >= 0) {
-          size_t closeLen = strlen(tagName) + 3;
-          body = viewStrndup(source + gpos + 1, (size_t)cl - (gpos + 1));
-          endPos = (size_t)cl + closeLen;
-        }
+    if (!selfClose) {
+      long cl = viewMatchClose(source, tagName, gpos + 1);
+      if (cl >= 0) {
+        size_t closeLen = strlen(tagName) + 3;
+        body = viewStrndup(source + gpos + 1, (size_t)cl - (gpos + 1));
+        endPos = (size_t)cl + closeLen;
       }
-      if (!body) body = viewStrdup("");
+    }
+    if (!body) body = viewStrdup("");
 
-      ViewNode *node = calloc(1, sizeof(*node));
-      if (node) {
-        node->name = name;
-        node->tag = tagName;
-        node->open = tag;
-        node->body = body;
-        node->html = viewStrndup(source + lpos, endPos - lpos);
-        node->pos = (int)lpos;
-        node->end = (int)endPos;
-        node->idx = nfound; /* posisi di `found` — dipakai viewBuildObjects */
-        viewPushNode(&found, &nfound, &fcap, node);
-      } else {
-        free(name);
-        free(tagName);
-        free(body);
-        free(tag);
-      }
+    ViewNode *node = calloc(1, sizeof(*node));
+    if (node) {
+      node->name = name;
+      node->tag = tagName;
+      node->open = tag;
+      node->body = body;
+      node->html = viewStrndup(source + lpos, endPos - lpos);
+      node->pos = (int)lpos;
+      node->end = (int)endPos;
+      node->idx = nfound; /* posisi di `found` — dipakai viewBuildObjects */
+      viewPushNode(&found, &nfound, &fcap, node);
     } else {
+      free(name);
+      free(tagName);
+      free(body);
       free(tag);
     }
-    free(id);
     pos = gpos + 1;
   }
 
@@ -939,6 +1025,11 @@ static void viewParsedFree(ViewParsed *p) {
 static void viewNodeFillObject(ViewNode *n, RuntimeValue *obj, bool attachNode) {
   if (!n || !obj) return;
   *obj = valueObject(NULL);
+  /* Sembilan field disiapkan sekaligus (satu blok GC); pengisian nilai
+   * lewat valueObjectSet hanya update in-place, tanpa alokasi key/entri. */
+  static const char *const fields[] = {"name",    "tag",  "open", "body", "html",
+                                      "pos",     "end",  "source", "children"};
+  valueObjectInitFields(obj, fields, 9);
   valueObjectSet(obj, "name", valueString(n->name ? n->name : ""));
   valueObjectSet(obj, "tag", valueString(n->tag ? n->tag : ""));
   valueObjectSet(obj, "open", valueString(n->open ? n->open : ""));
@@ -1012,13 +1103,22 @@ static void viewInitScope(ViewScope *scope, int argc, RuntimeValue *argv, int sl
   }
 }
 
+/* Buffer kerja per-thread yang dipakai ulang antar render. Isinya hanya
+ * perantara; render tidak pernah bersarang, jadi satu buffer aman. Yang
+ * dialokasikan per render tinggal string hasil akhir di arena GC — bukan
+ * dua blok baru (buffer + salinan) seperti sebelumnya. */
+static ViewBuf *viewScratch(void) {
+  static _Thread_local ViewBuf scratch;
+  scratch.len = 0;
+  scratch.ok = true;
+  if (scratch.data) scratch.data[0] = '\0';
+  return &scratch;
+}
+
+/* Salin hasil dari buffer kerja ke string GC. Buffer tidak di-free agar
+ * halaman yang sudah disentuh dipakai lagi pada render berikutnya. */
 static RuntimeValue viewFinish(ViewBuf *b) {
-  RuntimeValue out = valueString(b->data ? b->data : "");
-  free(b->data);
-  b->data = NULL;
-  b->len = b->cap = 0;
-  b->ok = false;
-  return out;
+  return valueString(b->data ? b->data : "");
 }
 
 static InterpreterResult viewRenderAllNative(int argc, RuntimeValue *argv, RuntimeEnv *env,
@@ -1031,11 +1131,11 @@ static InterpreterResult viewRenderAllNative(int argc, RuntimeValue *argv, Runti
   if (!node) return viewTypeError(error, "renderAll() cannot read element");
 
   viewCompile(node);
-  ViewBuf b = {.ok = true};
+  ViewBuf *b = viewScratch();
   ViewScope scope;
   viewInitScope(&scope, argc, argv, 1);
-  viewRenderNode(&b, node, &scope);
-  return resultNormal(viewFinish(&b));
+  viewRenderNode(b, node, &scope);
+  return resultNormal(viewFinish(b));
 }
 
 static InterpreterResult viewRenderDocumentNative(int argc, RuntimeValue *argv, RuntimeEnv *env,
@@ -1048,12 +1148,12 @@ static InterpreterResult viewRenderDocumentNative(int argc, RuntimeValue *argv, 
   if (!node) return viewTypeError(error, "renderDocument() cannot read element");
 
   viewCompile(node);
-  ViewBuf b = {.ok = true};
-  viewBufAppend(&b, "<!doctype html>\n");
+  ViewBuf *b = viewScratch();
+  viewBufAppend(b, "<!doctype html>\n");
   ViewScope scope;
   viewInitScope(&scope, argc, argv, 1);
-  viewRenderNode(&b, node, &scope);
-  return resultNormal(viewFinish(&b));
+  viewRenderNode(b, node, &scope);
+  return resultNormal(viewFinish(b));
 }
 
 static InterpreterResult viewRenderNative(int argc, RuntimeValue *argv, RuntimeEnv *env,
@@ -1121,11 +1221,11 @@ static InterpreterResult viewRenderHtmlNative(int argc, RuntimeValue *argv, Runt
   if (!parsed || !parsed->root) return resultNormal(valueString(""));
 
   viewCompile(parsed->root);
-  ViewBuf b = {.ok = true};
+  ViewBuf *b = viewScratch();
   ViewScope scope;
   viewInitScope(&scope, argc, argv, 1);
-  viewRunSegs(&b, parsed->root->bodySegs, parsed->root->nbodySegs, &scope);
-  return resultNormal(viewFinish(&b));
+  viewRunSegs(b, parsed->root->bodySegs, parsed->root->nbodySegs, &scope);
+  return resultNormal(viewFinish(b));
 }
 
 /* Padanan `renderHtml` Node: parse + render tanpa cache. Parse ke slot
@@ -1144,15 +1244,15 @@ static InterpreterResult viewRenderHtmlFreshNative(int argc, RuntimeValue *argv,
   }
 
   viewCompile(tmp.root);
-  ViewBuf b = {.ok = true};
+  ViewBuf *b = viewScratch();
   ViewScope scope;
   viewInitScope(&scope, argc, argv, 1);
-  viewRunSegs(&b, tmp.root->bodySegs, tmp.root->nbodySegs, &scope);
+  viewRunSegs(b, tmp.root->bodySegs, tmp.root->nbodySegs, &scope);
 
   tmp.hasArray = false;
   tmp.array = valueNull();
   viewParsedFree(&tmp);
-  return resultNormal(viewFinish(&b));
+  return resultNormal(viewFinish(b));
 }
 
 static InterpreterResult viewParseNative(int argc, RuntimeValue *argv, RuntimeEnv *env,
