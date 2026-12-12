@@ -1022,24 +1022,73 @@ static void viewParsedFree(ViewParsed *p) {
  * `attachNode` menambahkan properti `__view_node` — hanya boleh dipakai
  * kalau tree node dijamin hidup selama objek dipakai (jalur cache).
  * parseFresh membangun objek tanpa properti itu lalu membebaskan tree-nya. */
-static void viewNodeFillObject(ViewNode *n, RuntimeValue *obj, bool attachNode) {
-  if (!n || !obj) return;
-  *obj = valueObject(NULL);
-  /* Sembilan field disiapkan sekaligus (satu blok GC); pengisian nilai
-   * lewat valueObjectSet hanya update in-place, tanpa alokasi key/entri. */
-  static const char *const fields[] = {"name",    "tag",  "open", "body", "html",
-                                      "pos",     "end",  "source", "children"};
-  valueObjectInitFields(obj, fields, 9);
-  valueObjectSet(obj, "name", valueString(n->name ? n->name : ""));
-  valueObjectSet(obj, "tag", valueString(n->tag ? n->tag : ""));
-  valueObjectSet(obj, "open", valueString(n->open ? n->open : ""));
-  valueObjectSet(obj, "body", valueString(n->body ? n->body : ""));
-  valueObjectSet(obj, "html", valueString(n->html ? n->html : ""));
-  valueObjectSet(obj, "pos", valueNumber(n->pos));
-  valueObjectSet(obj, "end", valueNumber(n->end));
-  valueObjectSet(obj, "source", valueString("inline"));
-  valueObjectSet(obj, "children", valueArray(NULL, 0));
-  if (attachNode) valueObjectSet(obj, "__view_node", valuePtr(n));
+static RuntimeValue *viewNodeFillObject(ViewNode *n, RuntimeValue *obj, bool attachNode) {
+  static const char *const fields[] = {"name",    "tag",  "open", "body", "html", "pos",
+                                       "end",     "source", "children", "__view_node"};
+  if (!n || !obj) return NULL;
+
+  /* Satu blok GC per elemen: entri object + key + string kecil (name,
+   * tag, open, source) + array children. Versi lama memakai 1 blok
+   * entri + 6 blok string + 1 blok children per elemen; pada parse tanpa
+   * cache ribuan blok tambahan itu memicu collector jauh lebih sering.
+   * `body` dan `html` tetap blok sendiri karena ukurannya bisa sepanjang
+   * dokumen — menggabungkannya membuat alokasi besar menumpuk. */
+  int nf = attachNode ? 10 : 9;
+  const char *texts[4] = {n->name ? n->name : "", n->tag ? n->tag : "",
+                          n->open ? n->open : "", "inline"};
+  size_t keyBytes = 0;
+  for (int i = 0; i < nf; i++) keyBytes += strlen(fields[i]) + 1;
+  size_t textBytes = 0;
+  for (int i = 0; i < 4; i++) textBytes += strlen(texts[i]) + 1;
+
+  int cc = n->nchildren > 0 ? n->nchildren : 0;
+  size_t entriesBytes = sizeof(struct RuntimeObjectEntry) * (size_t)nf;
+  size_t textStart = entriesBytes + keyBytes;
+  size_t itemsStart = (textStart + textBytes + 7u) & ~(size_t)7u;
+  size_t total = itemsStart + sizeof(RuntimeValue) * (size_t)cc;
+
+  unsigned char *block = gccalloc(1, total);
+  if (!block) {
+    *obj = valueObject(NULL);
+    return NULL;
+  }
+
+  struct RuntimeObjectEntry *entries = (struct RuntimeObjectEntry *)block;
+  char *keyData = (char *)(block + entriesBytes);
+  for (int i = 0; i < nf; i++) {
+    const char *key = fields[i];
+    size_t len = strlen(key) + 1;
+    memcpy(keyData, key, len);
+    entries[i].key = keyData;
+    entries[i].value = valueNull();
+    entries[i].next = (i + 1 < nf) ? &entries[i + 1] : NULL;
+    keyData += len;
+  }
+
+  char *textData = (char *)(block + textStart);
+  RuntimeValue sv[4];
+  for (int i = 0; i < 4; i++) {
+    const char *text = texts[i];
+    size_t len = strlen(text) + 1;
+    memcpy(textData, text, len);
+    sv[i] = (RuntimeValue){.type = VALUE_STRING, .as.string = textData};
+    textData += len;
+  }
+
+  entries[0].value = sv[0]; /* name */
+  entries[1].value = sv[1]; /* tag */
+  entries[2].value = sv[2]; /* open */
+  entries[3].value = valueString(n->body ? n->body : "");
+  entries[4].value = valueString(n->html ? n->html : "");
+  entries[5].value = valueNumber(n->pos);
+  entries[6].value = valueNumber(n->end);
+  entries[7].value = sv[3]; /* source */
+  entries[8].value = valueArray(NULL, 0);
+  if (attachNode) entries[9].value = valuePtr(n);
+
+  *obj = valueObject(entries);
+  if (cc > 0) return (RuntimeValue *)(block + itemsStart);
+  return NULL;
 }
 
 static void viewBuildObjects(ViewParsed *p, bool attachNode) {
@@ -1069,11 +1118,11 @@ static void viewBuildObjects(ViewParsed *p, bool attachNode) {
   for (int i = 0; i < n; i++) {
     ViewNode *node = p->found[i];
     int count = node->nchildren;
-    RuntimeValue *items = NULL;
-    if (count > 0) {
-      items = gccalloc((size_t)count, sizeof(RuntimeValue));
-      if (!items) count = 0;
-    }
+    if (count <= 0) continue;
+    RuntimeValue children = valueNull();
+    if (!valueObjectGet(objs[i], "children", &children)) continue;
+    RuntimeValue *items = children.as.array.items;
+    if (!items) continue;
     for (int j = 0; j < count; j++)
       items[j] = objs[node->children[j]->idx];
     valueObjectSet(&objs[i], "children", valueArray(items, count));
