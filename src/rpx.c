@@ -78,6 +78,10 @@ typedef struct {
 typedef struct ViewScope {
   bool hasObj;
   RuntimeValue obj;
+  /* Slot cadangan (mis. `meta` otomatis): hanya dibaca bila lookup di
+   * `obj` gagal/null, tanpa menyalin objek slot pada setiap render. */
+  bool hasFallback;
+  RuntimeValue fallback;
   bool repeat;
   bool hasItem;
   RuntimeValue item;
@@ -573,6 +577,11 @@ static RuntimeValue viewResolve(ViewScope *scope, const char *path) {
     if (s->repeat && s->hasItem && s->item.type == VALUE_OBJECT) {
       RuntimeValue v;
       if (viewObjectGetPath(s->item, path, &v) && v.type != VALUE_NULL) return v;
+    }
+
+    if (s->hasFallback) {
+      RuntimeValue v;
+      if (viewObjectGetPath(s->fallback, path, &v) && v.type != VALUE_NULL) return v;
     }
   }
   return valueNull();
@@ -1144,11 +1153,20 @@ static InterpreterResult viewTypeError(Error *error, const char *message) {
   return resultFlow(FLOW_ERROR, valueNull());
 }
 
+/* `slotsIndex` = argumen objek slot; argumen sesudahnya (bila ada)
+ * menjadi slot cadangan yang hanya dipakai saat slot utama tidak punya
+ * nilainya. Dipakai wrapper `rupa.view` untuk menyuntikkan `meta` tanpa
+ * `json.merge` per render. */
 static void viewInitScope(ViewScope *scope, int argc, RuntimeValue *argv, int slotsIndex) {
   memset(scope, 0, sizeof(*scope));
   if (argc > slotsIndex && argv[slotsIndex].type == VALUE_OBJECT) {
     scope->hasObj = true;
     scope->obj = argv[slotsIndex];
+  }
+  int fallbackIndex = slotsIndex + 1;
+  if (argc > fallbackIndex && argv[fallbackIndex].type == VALUE_OBJECT) {
+    scope->hasFallback = true;
+    scope->fallback = argv[fallbackIndex];
   }
 }
 
@@ -1358,10 +1376,10 @@ InterpreterResult stdRpxInit(Node *node, int id, RuntimeEnv *env, Error *error) 
 
   struct RuntimeObjectEntry *entries = NULL;
   viewAddEntry(&entries, "render", viewRenderNative, 2);
-  viewAddEntry(&entries, "renderAll", viewRenderAllNative, 2);
-  viewAddEntry(&entries, "renderDocument", viewRenderDocumentNative, 2);
-  viewAddEntry(&entries, "renderHtml", viewRenderHtmlNative, 2);
-  viewAddEntry(&entries, "renderHtmlFresh", viewRenderHtmlFreshNative, 2);
+  viewAddEntry(&entries, "renderAll", viewRenderAllNative, 3);
+  viewAddEntry(&entries, "renderDocument", viewRenderDocumentNative, 3);
+  viewAddEntry(&entries, "renderHtml", viewRenderHtmlNative, 3);
+  viewAddEntry(&entries, "renderHtmlFresh", viewRenderHtmlFreshNative, 3);
   viewAddEntry(&entries, "parse", viewParseNative, 1);
   viewAddEntry(&entries, "parseFresh", viewParseFreshNative, 1);
   return resultNormal(valueObject(entries));
