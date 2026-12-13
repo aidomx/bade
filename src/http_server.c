@@ -4,6 +4,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 
 /* HTTP Server — thread-safe design.
  * Server thread: accept, recv, enqueue request, wait for response, send, close.
@@ -906,6 +907,49 @@ static void processRequest(PendingRequest *pr) {
   }
 }
 
+/* ==================== Dev access log ==================== */
+
+/* Ambil MIME type dari headers respons (tanpa parameter charset). */
+static void httpLogContentType(const char *headers, char *out, size_t cap) {
+  if (!out || cap == 0) return;
+  out[0] = '\0';
+  if (!headers) return;
+  const char *p = headers;
+  while (*p) {
+    if (!strncasecmp(p, "Content-Type:", 13)) {
+      p += 13;
+      while (*p == ' ' || *p == '\t') p++;
+      size_t n = 0;
+      while (*p && *p != '\r' && *p != '\n' && *p != ';' && n + 1 < cap)
+        out[n++] = *p++;
+      out[n] = '\0';
+      return;
+    }
+    const char *nl = strchr(p, '\n');
+    if (!nl) return;
+    p = nl + 1;
+  }
+}
+
+/* Satu baris catatan network untuk `rupa go dev`:
+ *   PATH METHOD STATUS TYPE SIZE TIME
+ * TIME = durasi request dalam milidetik. */
+static void httpLogRequest(const char *raw, int status, const char *type,
+                           int size, double ms) {
+  char method[16] = "-";
+  char path[256] = "-";
+  if (raw) sscanf(raw, "%15s %255s", method, path);
+  printf("%s %s %d %s %d %.1fms\n", path, method, status,
+         (type && type[0]) ? type : "-", size, ms);
+  fflush(stdout);
+}
+
+static double httpElapsedMs(const struct timespec *start,
+                            const struct timespec *end) {
+  return (double)(end->tv_sec - start->tv_sec) * 1000.0 +
+         (double)(end->tv_nsec - start->tv_nsec) / 1e6;
+}
+
 /* ==================== Server thread ==================== */
 static void *serverThread(void *arg) {
   int id = (int)(intptr_t)arg;
@@ -949,6 +993,12 @@ static void *serverThread(void *arg) {
     int client_fd = accept(server->server_fd, NULL, NULL);
     if (client_fd < 0) break;
 
+    /* Catat network hanya di `rupa go dev` (runner mematikan mode blokir
+     * dan bukan build statis). Server biasa tetap tenang. */
+    bool devLog = !appBuildMode && !appListenBlocking;
+    struct timespec logStart;
+    if (devLog) clock_gettime(CLOCK_MONOTONIC, &logStart);
+
     /* Read request */
     char buffer[MAX_REQUEST_SIZE];
     int n = recv(client_fd, buffer, sizeof(buffer) - 1, 0);
@@ -965,6 +1015,11 @@ static void *serverThread(void *arg) {
       const char *err = "HTTP/1.1 503 Service Unavailable\r\n"
                         "Content-Length: 0\r\nConnection: close\r\n\r\n";
       send(client_fd, err, (int)strlen(err), 0);
+      if (devLog) {
+        struct timespec logEnd;
+        clock_gettime(CLOCK_MONOTONIC, &logEnd);
+        httpLogRequest(buffer, 503, "-", 0, httpElapsedMs(&logStart, &logEnd));
+      }
       close(client_fd);
       continue;
     }
@@ -988,6 +1043,16 @@ static void *serverThread(void *arg) {
       bool head_only = strncmp(pr->request, "HEAD ", 5) == 0;
       int len = buildResponseString(&pr->response, response_buf, sizeof(response_buf), head_only);
       send(client_fd, response_buf, len, 0);
+    }
+
+    if (devLog) {
+      struct timespec logEnd;
+      clock_gettime(CLOCK_MONOTONIC, &logEnd);
+      char type[64];
+      httpLogContentType(pr->response.headers_buf, type, sizeof(type));
+      httpLogRequest(pr->request, pr->response.status, type,
+                     pr->response.body_len,
+                     httpElapsedMs(&logStart, &logEnd));
     }
 
     close(client_fd);
