@@ -1223,6 +1223,48 @@ static InterpreterResult viewRenderDocumentNative(int argc, RuntimeValue *argv, 
   return resultNormal(viewFinish(b));
 }
 
+/* Apakah file entry menulis pragma @unsafe:html di bagian atas?
+ *
+ * Dicek dari file sumber (bukan dari state lexer) supaya hasil cache
+ * pipeline tidak membuat izin HTML hilang. Satu file = satu pembacaan per
+ * proses, jadi mengubah pragma perlu restart proses.
+ */
+static bool viewEntryAllowsUnsafeHtml(void) {
+  const char *path = getSourceFilePath();
+  if (!path || !*path) return false;
+
+  static char cachedPath[1024];
+  static bool cached = false;
+  static bool cachedValue = false;
+  if (cached && !strcmp(cachedPath, path)) return cachedValue;
+
+  snprintf(cachedPath, sizeof(cachedPath), "%s", path);
+  cached = true;
+  cachedValue = false;
+
+  FILE *f = fopen(path, "rb");
+  if (!f) return false;
+  char buf[8192];
+  size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+  fclose(f);
+  buf[n] = '\0';
+  cachedValue = findUnsafeHtmlPragma(buf, (int)n) >= 0;
+  return cachedValue;
+}
+
+/* Apakah teks berisi tag HTML (bukan pembanding `<` biasa)? Dipakai untuk
+ * menolak HTML mentah di render() pada file tanpa pragma @unsafe:html. */
+static bool viewLooksLikeHtml(const char *s) {
+  if (!s) return false;
+  for (const char *p = s; *p; p++) {
+    if (*p != '<') continue;
+    char c = p[1];
+    bool tagish = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '/' || c == '!';
+    if (tagish && strchr(p + 1, '>')) return true;
+  }
+  return false;
+}
+
 static InterpreterResult viewRenderNative(int argc, RuntimeValue *argv, RuntimeEnv *env,
                                           Error *error) {
   (void)env;
@@ -1258,6 +1300,21 @@ static InterpreterResult viewRenderNative(int argc, RuntimeValue *argv, RuntimeE
       contentOwned = valueTextOf(argv[1]);
       content = contentOwned ? contentOwned : "";
     }
+  }
+
+  /* HTML mentah di render() hanya untuk file yang menulis pragma
+   * @unsafe:html di bagian atas. Tanpa pragma, tag ditolak supaya HTML
+   * tidak masuk diam-diam; jalur aman = marker {{...}} di template. */
+  if (!unsafeHtmlMode() && !viewEntryAllowsUnsafeHtml() && viewLooksLikeHtml(content)) {
+    free(contentOwned);
+    if (error)
+      addError(error, (ErrorInfo){.code = (char *)"UnsafeHtmlError",
+                                  .message = (char *)"render() rejects raw HTML; add @unsafe:html "
+                                                     "at the top of the file or use {{...}} markers",
+                                  .line = 1,
+                                  .row = 1,
+                                  .type = ERR_INTERNAL});
+    return resultFlow(FLOW_ERROR, valueNull());
   }
 
   size_t contentLen = strlen(content);
