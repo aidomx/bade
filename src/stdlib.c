@@ -22,6 +22,8 @@ extern InterpreterResult stdProcessInit(Node *node, int id, RuntimeEnv *env,
                                         Error *error);
 extern InterpreterResult stdPerfInit(Node *node, int id, RuntimeEnv *env,
                                      Error *error);
+extern InterpreterResult stdMarkdownInit(Node *node, int id, RuntimeEnv *env,
+                                        Error *error);
 
 /* Module registry */
 typedef struct {
@@ -46,6 +48,7 @@ static StdModuleEntry stdlib_modules[] = {{"os", stdOsInit},
                                           {"rpx", stdRpxInit},
                                           {"process", stdProcessInit},
                                           {"perf", stdPerfInit},
+                                          {"markdown", stdMarkdownInit},
                                           {NULL, NULL}};
 
 /* Initialize stdlib — do NOT register modules as globals.
