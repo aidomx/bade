@@ -10,7 +10,6 @@ extern bool pkgReadJsonString(const char *json, const char *key, char *out, size
 extern bool pkgReadModuleJson(const char *dir, char *name, size_t nameSize, char *version,
                               size_t versionSize, char *author, size_t authorSize,
                               char *description, size_t descSize);
-extern int pkgListArchive(const char *archivePath, const char *label);
 
 static void showUsage(void) {
   fprintf(stderr, "Usage: rupa <command> [args]\n\n");
@@ -21,8 +20,6 @@ static void showUsage(void) {
   fprintf(stderr, "  rupa add | install -g <directory>       Auto-detect name, global\n");
   fprintf(stderr, "  rupa remove <package>         Remove from local archive\n");
   fprintf(stderr, "  rupa remove -g <package>      Remove from global archive\n");
-  fprintf(stderr, "  rupa list                     List local packages\n");
-  fprintf(stderr, "  rupa list -g                  List global packages\n");
   fprintf(stderr, "\nArchives:\n");
   fprintf(stderr, "  Local:  ./modules/rupa_modules.tar.gz\n");
   fprintf(stderr, "  Global: ~/.rupa/rupa_modules.tar.gz\n");
@@ -205,17 +202,6 @@ int stdlibManage(const char *args[], int length) {
     }
 
     return removeLocalPackage(args[argStart], global);
-  }
-
-  if (strcmp(command, "list") == 0) {
-    if (global) {
-      char *archivePath = getGlobalArchive();
-      pkgListArchive(archivePath, "Global packages (~/.rupa/rupa_modules.tar.gz)");
-      free(archivePath);
-    } else {
-      pkgListArchive(LOCAL_ARCHIVE, "Local packages (./modules/rupa_modules.tar.gz)");
-    }
-    return 0;
   }
 
   fprintf(stderr, "Unknown command: %s\n", command);
