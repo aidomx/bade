@@ -4,7 +4,6 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <time.h>
 
 /* HTTP Server — thread-safe design.
  * Server thread: accept, recv, enqueue request, wait for response, send, close.
