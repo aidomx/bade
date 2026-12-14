@@ -868,7 +868,7 @@ static void processRequest(PendingRequest *pr) {
      * Halaman di-parse ulang tiap request (hot reload), termasuk modul
      * lokal karena module cache di-reset. */
     if (server->default_dev) {
-      moduleCacheReset();
+      pageDevPrepare(server->default_root);
       bool ok = false;
       if (routePathEquals(route_path, "/") && server->default_entry[0])
         ok = pageRunPath(server->default_entry, req_val, res_val, NULL);
@@ -1787,6 +1787,8 @@ int httpRunDefaultDev(const char *entry, const char *root, int port, bool hotRel
              sizeof(serverTable[appServerId].default_entry), "%s", entry);
 
   const char *serveRoot = (root && *root) ? root : ".";
+  snprintf(serverTable[appServerId].default_root,
+           sizeof(serverTable[appServerId].default_root), "%s", serveRoot);
   pageSetRoot(serveRoot);
 
   /* Fallback statis: /path → <root>/path (seperti python3 -m http.server),
