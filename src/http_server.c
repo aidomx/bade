@@ -666,6 +666,20 @@ static void httpApplyResFields(RuntimeValue res_val, HttpResponse *res) {
     memcpy(res->body, body_val.as.string, res->body_len);
     res->body[res->body_len] = '\0';
   }
+
+  /* Hasil halaman berupa object { status, location, contentType, body }
+   * (class/function main) diterapkan sebagai header/field respons. */
+  RuntimeValue field;
+  if (valueObjectGet(res_val, "contentType", &field) && field.type == VALUE_STRING &&
+      field.as.string && field.as.string[0]) {
+    RuntimeValue args[2] = {valueString("Content-Type"), field};
+    resSetHeader(2, args, NULL, NULL);
+  }
+  if (valueObjectGet(res_val, "location", &field) && field.type == VALUE_STRING &&
+      field.as.string && field.as.string[0]) {
+    RuntimeValue args[2] = {valueString("Location"), field};
+    resSetHeader(2, args, NULL, NULL);
+  }
 }
 
 /* Panggil handler rupa dengan (req, res): native atau fungsi user. Param
@@ -847,6 +861,28 @@ static void processRequest(PendingRequest *pr) {
     res->headers_len = snprintf(res->headers_buf, MAX_RESPONSE_SIZE,
                                 "Content-Type: text/html; charset=utf-8\r\n");
 
+    /* Dev server default tanpa serve.rp: semua path dicoba sebagai halaman
+     * otomatis (`/` → entry app/main.rp atau main.rp, `/x` → app/x.rp),
+     * lalu fallback file statis di akar project — sehingga `rupa go dev`
+     * langsung menyajikan aplikasi seperti `python3 -m http.server`.
+     * Halaman di-parse ulang tiap request (hot reload), termasuk modul
+     * lokal karena module cache di-reset. */
+    if (server->default_dev) {
+      moduleCacheReset();
+      bool ok = false;
+      if (routePathEquals(route_path, "/") && server->default_entry[0])
+        ok = pageRunPath(server->default_entry, req_val, res_val, NULL);
+      else
+        ok = pageRun(route_path, req_val, res_val, NULL);
+      if (ok)
+        httpApplyResFields(res_val, res);
+      else if (httpTryStatic(route_path, res))
+        ; /* file statis akar project — sudah mengisi respons */
+      else
+        httpApplyNotFound(res, req_val, res_val);
+      return;
+    }
+
     HttpRoute *route = routeFind(req.method, route_path, &params);
     if (!route && !strcmp(req.method, "HEAD")) route = routeFind("GET", route_path, &params);
     valueObjectSet(&req_val, "params", params);
@@ -994,7 +1030,7 @@ static void *serverThread(void *arg) {
 
     /* Catat network hanya di `rupa go dev` (runner mematikan mode blokir
      * dan bukan build statis). Server biasa tetap tenang. */
-    bool devLog = !appBuildMode && !appListenBlocking;
+    bool devLog = !appBuildMode && (!appListenBlocking || server->default_dev);
     struct timespec logStart;
     if (devLog) clock_gettime(CLOCK_MONOTONIC, &logStart);
 
@@ -1726,6 +1762,56 @@ static InterpreterResult appListen(int argc, RuntimeValue *argv, RuntimeEnv *env
    * Runner dev mematikan mode blokir supaya serve.c bisa watch/reload. */
   if (appListenBlocking) pthread_join(server->thread, NULL);
   return resultNormal(valueNumber(appServerId));
+}
+
+/* ==================== dev server default (tanpa serve.rp) ==================== */
+
+/* `rupa go dev` tanpa serve.rp: satu app server yang melayani halaman
+ * otomatis (`/` → entry app/main.rp atau main.rp, path lain → app/<path>.rp)
+ * lalu fallback file statis di akar project. Halaman dijalankan ulang tiap
+ * request, jadi perubahan source/komponen langsung terlihat (hot reload).
+ * Memblokir sampai proses berhenti. */
+int httpRunDefaultDev(const char *entry, const char *root, int port, bool hotReload) {
+  if (port <= 0 || port > 65535) port = 8000;
+
+  InterpreterResult created = httpCreateServer(0, NULL, NULL, NULL);
+  (void)created;
+  if (appServerId < 0) {
+    fprintf(stderr, "rupa go: default dev server gagal dibuat\n");
+    return 1;
+  }
+
+  serverTable[appServerId].default_dev = true;
+  if (entry && *entry)
+    snprintf(serverTable[appServerId].default_entry,
+             sizeof(serverTable[appServerId].default_entry), "%s", entry);
+
+  const char *serveRoot = (root && *root) ? root : ".";
+  pageSetRoot(serveRoot);
+
+  /* Fallback statis: /path → <root>/path (seperti python3 -m http.server),
+   * termasuk / → index.html bila tidak ada halaman app. */
+  if (staticMountCount < MAX_STATIC_MOUNTS) {
+    HttpStaticMount *m = &staticMounts[staticMountCount];
+    snprintf(m->prefix, sizeof(m->prefix), "/");
+    snprintf(m->dir, sizeof(m->dir), "%s", serveRoot);
+    size_t dlen = strlen(m->dir);
+    while (dlen > 1 && m->dir[dlen - 1] == '/')
+      m->dir[--dlen] = '\0';
+    m->used = true;
+    staticMountCount++;
+  }
+
+  printf("serve: http://127.0.0.1:%d (dev server default — %s)\n", port,
+         (entry && *entry) ? entry : "app/main.rp");
+  printf("serve: hot reload %s — halaman di-parse ulang tiap request, "
+         "Ctrl+C untuk berhenti\n",
+         hotReload ? "aktif" : "nonaktif");
+  fflush(stdout);
+
+  RuntimeValue portArg = valueNumber(port);
+  InterpreterResult r = appListen(1, &portArg, NULL, NULL);
+  return r.flow == FLOW_ERROR ? 1 : 0;
 }
 
 /* ==================== app.get/post/put/patch/delete/head/options ===== */
