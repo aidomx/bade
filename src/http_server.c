@@ -665,6 +665,18 @@ static void httpApplyResFields(RuntimeValue res_val, HttpResponse *res) {
     if (res->body_len >= MAX_RESPONSE_SIZE) res->body_len = MAX_RESPONSE_SIZE - 1;
     memcpy(res->body, body_val.as.string, res->body_len);
     res->body[res->body_len] = '\0';
+  } else if (valueObjectGet(res_val, "body", &body_val) &&
+             (body_val.type == VALUE_OBJECT || body_val.type == VALUE_ARRAY ||
+              body_val.type == VALUE_NUMBER || body_val.type == VALUE_DECIMAL ||
+              body_val.type == VALUE_BOOLEAN)) {
+    /* `res.body = { ... }` — serialisasi JSON seperti body hasil main. */
+    InterpreterResult jr = jsonStringify(1, &body_val, NULL, NULL);
+    if (jr.flow == FLOW_NORMAL && jr.value.type == VALUE_STRING && jr.value.as.string) {
+      res->body_len = (int)strlen(jr.value.as.string);
+      if (res->body_len >= MAX_RESPONSE_SIZE) res->body_len = MAX_RESPONSE_SIZE - 1;
+      memcpy(res->body, jr.value.as.string, res->body_len);
+      res->body[res->body_len] = '\0';
+    }
   }
 
   /* Hasil halaman berupa object { status, location, contentType, body }
