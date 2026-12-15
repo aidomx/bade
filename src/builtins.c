@@ -170,11 +170,13 @@ static InterpreterResult builtinEvents(int argc, RuntimeValue *argv, RuntimeEnv 
     const char *marker = NULL;
     const char *event = NULL;
     RuntimeValue handler = valueNull();
-    if (!eventRegistryGet(i, &marker, &event, &handler)) continue;
+    bool css = false;
+    if (!eventRegistryGet(i, &marker, &event, &handler, &css)) continue;
 
     RuntimeValue item = valueObject(NULL);
     valueObjectSet(&item, "marker", valueString(gcstrdup(marker)));
     valueObjectSet(&item, "event", valueString(gcstrdup(event)));
+    valueObjectSet(&item, "css", valueBoolean(css));
     valueObjectSet(&item, "handler", handler);
     items[used++] = item;
   }
