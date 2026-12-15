@@ -1817,6 +1817,9 @@ bool httpBuildStatic(const char *dest, const char *base404, int *pagesOut,
 
   BuildPaths queue = {0};
   buildPathsPush(&queue, "/");
+  /* Endpoint SEO standar ikut di-emisi bila route tersedia (404 diabaikan). */
+  buildPathsPush(&queue, "/robots.txt");
+  buildPathsPush(&queue, "/sitemap.xml");
 
   int pages = 0, assets = 0;
   int head = 0;
