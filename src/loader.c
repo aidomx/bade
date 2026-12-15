@@ -222,12 +222,12 @@ static int extractEmbeddedArchive(const char *extractDir) {
   if (!e || !e->data || !e->size) return -1;
 
   char archivePath[1024];
-  snprintf(archivePath, sizeof(archivePath), "%s/%s", extractDir, e->name);
+  rupaCat3(archivePath, sizeof(archivePath), extractDir, "/", e->name);
 
   /* Sudah diekstraksi dari arsip yang sama: lewati tulis + tar. */
   if (sameEmbeddedFile(archivePath, (const unsigned char *)e->data, e->size)) {
     char extracted[1024];
-    snprintf(extracted, sizeof(extracted), "%s/extracted", extractDir);
+    rupaCat3(extracted, sizeof(extracted), extractDir, "/extracted", "");
     if (fileExists(extracted)) return 0;
   }
 
@@ -240,7 +240,7 @@ static int extractEmbeddedArchive(const char *extractDir) {
   if (!written) return -1;
 
   char extracted[1024];
-  snprintf(extracted, sizeof(extracted), "%s/extracted", extractDir);
+  rupaCat3(extracted, sizeof(extracted), extractDir, "/extracted", "");
   return extractArchive(archivePath, extracted);
 }
 
@@ -380,9 +380,9 @@ void stdlibLoaderInit(void) {
   {
     char *systemDir = getSystemExtractDir();
     if (extractEmbeddedArchive(systemDir) == 0) {
-      strncpy(extractedSystemDir, systemDir, sizeof(extractedSystemDir) - 1);
+      rupaCopyStr(extractedSystemDir, sizeof(extractedSystemDir), systemDir);
       char extracted[1024];
-      snprintf(extracted, sizeof(extracted), "%s/extracted", systemDir);
+      rupaCat3(extracted, sizeof(extracted), systemDir, "/extracted", "");
       scanDir(extracted, 1);
     }
   }
@@ -392,7 +392,7 @@ void stdlibLoaderInit(void) {
   if (globalArchive) {
     char *globalDir = getGlobalExtractDir();
     if (extractArchive(globalArchive, globalDir) == 0) {
-      strncpy(extractedGlobalDir, globalDir, sizeof(extractedGlobalDir) - 1);
+      rupaCopyStr(extractedGlobalDir, sizeof(extractedGlobalDir), globalDir);
       scanDir(globalDir, 10);
     }
     free(globalArchive);
@@ -403,7 +403,7 @@ void stdlibLoaderInit(void) {
   if (localArchive) {
     char *localDir = getLocalExtractDir();
     if (extractArchive(localArchive, localDir) == 0) {
-      strncpy(extractedLocalDir, localDir, sizeof(extractedLocalDir) - 1);
+      rupaCopyStr(extractedLocalDir, sizeof(extractedLocalDir), localDir);
       scanDir(localDir, 20);
     }
     free(localArchive);
@@ -420,9 +420,9 @@ void stdlibLoaderRefresh(void) {
   {
     char *systemDir = getSystemExtractDir();
     if (extractEmbeddedArchive(systemDir) == 0) {
-      strncpy(extractedSystemDir, systemDir, sizeof(extractedSystemDir) - 1);
+      rupaCopyStr(extractedSystemDir, sizeof(extractedSystemDir), systemDir);
       char extracted[1024];
-      snprintf(extracted, sizeof(extracted), "%s/extracted", systemDir);
+      rupaCat3(extracted, sizeof(extracted), systemDir, "/extracted", "");
       scanDir(extracted, 1);
     }
   }
@@ -432,7 +432,7 @@ void stdlibLoaderRefresh(void) {
   if (globalArchive) {
     char *globalDir = getGlobalExtractDir();
     if (extractArchive(globalArchive, globalDir) == 0) {
-      strncpy(extractedGlobalDir, globalDir, sizeof(extractedGlobalDir) - 1);
+      rupaCopyStr(extractedGlobalDir, sizeof(extractedGlobalDir), globalDir);
       scanDir(globalDir, 10);
     }
     free(globalArchive);
@@ -443,7 +443,7 @@ void stdlibLoaderRefresh(void) {
   if (localArchive) {
     char *localDir = getLocalExtractDir();
     if (extractArchive(localArchive, localDir) == 0) {
-      strncpy(extractedLocalDir, localDir, sizeof(extractedLocalDir) - 1);
+      rupaCopyStr(extractedLocalDir, sizeof(extractedLocalDir), localDir);
       scanDir(localDir, 20);
     }
     free(localArchive);

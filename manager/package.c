@@ -1,3 +1,4 @@
+#include <bade.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -104,19 +105,19 @@ int listArchive(const char *archivePath, const char *label) {
 
   snprintf(cmd, sizeof(cmd), "rm -rf \"%s\" && mkdir -p \"%s\" && tar %s \"%s\" -C \"%s\" 2>/dev/null",
            extractDir, extractDir, flags, archivePath, extractDir);
-  if (system(cmd) != 0) {
+  if (rupaRunShell(cmd) != 0) {
     fprintf(stderr, "Error: failed to read archive '%s'.\n", archivePath);
     snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", extractDir);
-    system(cmd);
+    rupaRunShell(cmd);
     return 1;
   }
 
   printf("%s:\n", label);
   fflush(stdout);
   snprintf(cmd, sizeof(cmd), "find \"%s\" -mindepth 1 -maxdepth 1 -type d -printf '%%f\\n' 2>/dev/null | sort", extractDir);
-  int ret = system(cmd);
+  int ret = rupaRunShell(cmd);
 
   snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", extractDir);
-  system(cmd);
+  rupaRunShell(cmd);
   return ret == 0 ? 0 : 1;
 }

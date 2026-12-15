@@ -140,6 +140,21 @@ static InterpreterResult builtinToString(int argc, RuntimeValue *argv, RuntimeEn
   }
 }
 
+/* ==================== _runtimeScript(body) ==================== */
+/* Daftarkan runtime browser untuk GET /__rupa/dom.js; kembalikan versi hash. */
+extern const char *httpRegisterScriptAsset(const char *body);
+
+static InterpreterResult builtinRuntimeScript(int argc, RuntimeValue *argv,
+                                              RuntimeEnv *env, Error *error) {
+  (void)env;
+  (void)error;
+  const char *body = (argc > 0 && argv[0].type == VALUE_STRING && argv[0].as.string)
+                         ? argv[0].as.string
+                         : "";
+  const char *version = httpRegisterScriptAsset(body);
+  return resultNormal(valueString(gcstrdup(version ? version : "")));
+}
+
 /* ==================== Register builtins ==================== */
 
 /* print_format.c — println (print + newline otomatis) */
@@ -203,6 +218,7 @@ void builtinsInit(RuntimeEnv *env) {
   semSet(env, "modhelp", valueNativeFunction("modhelp", builtinModhelp, 1));
   /* Internal: handler marker @event:target untuk rupa.dom. */
   semSet(env, "_events", valueNativeFunction("_events", builtinEvents, 0));
+  semSet(env, "_runtimeScript", valueNativeFunction("_runtimeScript", builtinRuntimeScript, 1));
   semSet(env, "NO_PRETTY", valueBoolean(true));
   /* `_` — placeholder "tanpa nilai": dipakai `new Object(_, {...})` dan
    * `app.get('/', _)` (rute halaman otomatis). Sengaja null, bukan fungsi. */

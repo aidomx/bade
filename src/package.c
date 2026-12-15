@@ -55,7 +55,11 @@ bool pkgReadModuleJson(const char *dir, char *name, size_t nameSize, char *versi
     fclose(f);
     return false;
   }
-  fread(json, 1, size, f);
+  if (size < 0 || fread(json, 1, (size_t)size, f) != (size_t)size) {
+    free(json);
+    fclose(f);
+    return false;
+  }
   json[size] = '\0';
   fclose(f);
 
@@ -81,14 +85,14 @@ int pkgListArchive(const char *archivePath, const char *label) {
   char *cmd = gccalloc(MAX_CMD_LENGTH, sizeof(char));
   snprintf(cmd, MAX_CMD_LENGTH, "mkdir -p \"%s\" && tar xzf \"%s\" -C \"%s\" 2>/dev/null",
            extractDir, archivePath, extractDir);
-  system(cmd);
+  rupaRunShell(cmd);
 
   printf("%s:\n", label);
   snprintf(cmd, MAX_CMD_LENGTH, "ls -1 \"%s\"", extractDir);
-  int ret = system(cmd);
+  int ret = rupaRunShell(cmd);
 
   snprintf(cmd, MAX_CMD_LENGTH, "rm -rf \"%s\"", extractDir);
-  system(cmd);
+  rupaRunShell(cmd);
 
   return ret;
 }

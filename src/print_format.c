@@ -88,11 +88,22 @@ static int formatOneSpec(char **out, size_t *len, size_t *cap, const char *fmt,
 
   /* Konversi C dari body rupa: '%' + body + spec (semua spec yang
    * dikenali rupa valid juga sebagai konversi C untuk kind terkait). */
+  /* Nilai rupa disimpan sebagai long long (64-bit). Spesifier integer harus
+   * memakai modifier `ll`, kalau tidak printf membaca 32-bit dan memotong
+   * angka besar (mis. "%d" untuk 499999500000 menjadi 1783293664). */
+  bool integral = spec == 'd' || spec == 'i' || spec == 'u' || spec == 'x' ||
+                  spec == 'X' || spec == 'o';
+  size_t plen = (size_t)(q - fmt);
   char conv[64];
-  if ((size_t)(q - fmt) + 2 > sizeof(conv)) return 0;
-  memcpy(conv, fmt, (size_t)(q - fmt));
-  conv[q - fmt] = spec;
-  conv[q - fmt + 1] = '\0';
+  if (plen + (integral ? 2 : 0) + 2 > sizeof(conv)) return 0;
+  memcpy(conv, fmt, plen);
+  size_t k = plen;
+  if (integral) {
+    conv[k++] = 'l';
+    conv[k++] = 'l';
+  }
+  conv[k++] = spec;
+  conv[k] = '\0';
 
   enum { K_CHR, K_DBL, K_INT, K_UINT } kind;
   char ch = 0;
@@ -233,6 +244,32 @@ static void renderFormatArgs(char **out, size_t *len, size_t *cap, const char *f
   }
 }
 
+/* Render argumen print ke buffer: pola 2 (multi-arg) dan pola 3
+ * (printf-style). Dipakai printRenderArgs (setelah stream/color
+ * ditangani) dan printlog (tanpa stream/color). */
+static void renderArgsCore(char **out, size_t *len, size_t *cap, RuntimeValue *args, int argc,
+                           RuntimeEnv *env, Error *error, bool interp) {
+  if (argc <= 0 || !args) return;
+
+  /* Pola 3: arg pertama string ber-format + ada sisa arg. String polos
+   * tidak terpengaruh (countSpecs == 0). */
+  const char *fmt = NULL;
+  int specs = 0;
+  if (args[0].type == VALUE_STRING && args[0].as.string && argc > 1) {
+    specs = countSpecs(args[0].as.string);
+    if (specs > 0) fmt = args[0].as.string;
+  }
+
+  if (fmt) {
+    renderFormatArgs(out, len, cap, fmt, args + 1, argc - 1, env, error, interp);
+  } else {
+    for (int i = 0; i < argc; i++) {
+      if (i > 0) printBufAppend(out, len, cap, " ");
+      renderOneArg(out, len, cap, args[i], env, error, interp);
+    }
+  }
+}
+
 int printRenderArgs(RuntimeValue *args, int argc, RuntimeEnv *env, Error *error,
                     FILE *fallback, bool interp, bool *streamed) {
   *streamed = false;
@@ -258,24 +295,7 @@ int printRenderArgs(RuntimeValue *args, int argc, RuntimeEnv *env, Error *error,
   size_t len = 0, cap = 0;
   if (isColor) printBufAppendColor(&buf, &len, &cap, rgb);
 
-  /* Pola 3: arg pertama (setelah stream) string ber-format + ada sisa
-   * arg. String polos tidak terpengaruh (countSpecs == 0). */
-  const char *fmt = NULL;
-  int specs = 0;
-  if (args[first].type == VALUE_STRING && args[first].as.string && first + 1 < argc) {
-    specs = countSpecs(args[first].as.string);
-    if (specs > 0) fmt = args[first].as.string;
-  }
-
-  if (fmt) {
-    renderFormatArgs(&buf, &len, &cap, fmt, args + first + 1, argc - first - 1, env, error,
-                     interp);
-  } else {
-    for (int i = first; i < argc; i++) {
-      if (i > first) printBufAppend(&buf, &len, &cap, " ");
-      renderOneArg(&buf, &len, &cap, args[i], env, error, interp);
-    }
-  }
+  renderArgsCore(&buf, &len, &cap, args + first, argc - first, env, error, interp);
 
   if (isColor) printBufAppend(&buf, &len, &cap, "\x1b[0m");
 
@@ -403,10 +423,74 @@ static InterpreterResult builtinSnprint(int argc, RuntimeValue *argv, RuntimeEnv
   return resultNormal(valueNumber((long long)len));
 }
 
+/* ==================== printlog ==================== */
+
+/* Antrean log untuk console browser. printlog() merender argumen dengan
+ * mesin print yang sama (pola 2/3, tanpa newline) lalu menyimpannya di
+ * antrean ini. rupamod/dom/dom.rp mengambilnya lewat _takeLogs() dan
+ * mengirimnya ke browser sebagai script `log` (console.log). Jadi log
+ * tidak ditulis ke stdout server. */
+static char **printLogQueue = NULL;
+static int printLogCount = 0;
+static int printLogCap = 0;
+
+static void printLogPush(const char *text) {
+  if (printLogCount >= printLogCap) {
+    int next = printLogCap ? printLogCap * 2 : 8;
+    char **grown = realloc(printLogQueue, (size_t)next * sizeof(*grown));
+    if (!grown) return;
+    printLogQueue = grown;
+    printLogCap = next;
+  }
+  size_t n = strlen(text);
+  char *copy = malloc(n + 1);
+  if (!copy) return;
+  memcpy(copy, text, n + 1);
+  printLogQueue[printLogCount++] = copy;
+}
+
+/* printlog(...) — kirim log ke console browser (console.log). Variadic,
+ * pola argumen sama dengan println tanpa newline. Return null. */
+static InterpreterResult builtinPrintlog(int argc, RuntimeValue *argv, RuntimeEnv *env,
+                                         Error *error) {
+  char *buf = NULL;
+  size_t len = 0, cap = 0;
+  renderArgsCore(&buf, &len, &cap, argv, argc, env, error, false);
+  printLogPush(buf ? buf : "");
+  free(buf);
+  return resultNormal(valueNull());
+}
+
+/* _takeLogs() — ambil dan kosongkan antrean log printlog() (internal,
+ * dipakai rupa.dom untuk mengirim log ke browser). */
+static InterpreterResult builtinTakeLogs(int argc, RuntimeValue *argv, RuntimeEnv *env,
+                                         Error *error) {
+  (void)argc;
+  (void)argv;
+  (void)env;
+  (void)error;
+  int count = printLogCount;
+  if (count <= 0) return resultNormal(valueArray(NULL, 0));
+
+  RuntimeValue *items = gccalloc((size_t)count, sizeof(*items));
+  if (!items) return resultNormal(valueArray(NULL, 0));
+  for (int i = 0; i < count; i++) {
+    items[i] = valueString(gcstrdup(printLogQueue[i] ? printLogQueue[i] : ""));
+    free(printLogQueue[i]);
+  }
+  free(printLogQueue);
+  printLogQueue = NULL;
+  printLogCount = 0;
+  printLogCap = 0;
+  return resultNormal(valueArray(items, count));
+}
+
 void printBuiltinsInit(RuntimeEnv *env) {
   if (!env) return;
   /* paramCount = 0 hanya metadata; native function tidak menegakkan
    * arity (interpretCall memakai ast->call.length), jadi variadic aman. */
   semSet(env, "println", valueNativeFunction("println", builtinPrintln, 0));
+  semSet(env, "printlog", valueNativeFunction("printlog", builtinPrintlog, 0));
+  semSet(env, "_takeLogs", valueNativeFunction("_takeLogs", builtinTakeLogs, 0));
   semSet(env, "snprint", valueNativeFunction("snprint", builtinSnprint, 3));
 }

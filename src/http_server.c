@@ -1,9 +1,12 @@
 #include <bade.h>
 
 #include <errno.h>
+#include <netinet/tcp.h>
 #include <strings.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 /* HTTP Server — thread-safe design.
  * Server thread: accept, recv, enqueue request, wait for response, send, close.
@@ -373,6 +376,45 @@ static InterpreterResult resSend(int argc, RuntimeValue *argv, RuntimeEnv *env, 
     return resultNormal(valueNull());
   }
   return resJson(1, argv, env, error);
+}
+
+/* Kirim seluruh buffer (menangani send parsial + EINTR, tanpa SIGPIPE). */
+static void httpSendAll(int fd, const char *data, int len) {
+  int sent = 0;
+  while (sent < len) {
+#ifdef MSG_NOSIGNAL
+    ssize_t n = send(fd, data + sent, (size_t)(len - sent), MSG_NOSIGNAL);
+#else
+    ssize_t n = send(fd, data + sent, (size_t)(len - sent), 0);
+#endif
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR) continue;
+      break;
+    }
+    sent += (int)n;
+  }
+}
+
+/* Apakah header request memuat `name: value` (tidak peka huruf besar). */
+static bool httpRequestHeaderHas(const char *headers, const char *name, const char *value) {
+  if (!headers || !name || !value) return false;
+  size_t nameLen = strlen(name);
+  const char *line = headers;
+  while (*line) {
+    const char *eol = strstr(line, "\r\n");
+    size_t lineLen = eol ? (size_t)(eol - line) : strlen(line);
+    if (lineLen > nameLen && !strncasecmp(line, name, nameLen) && line[nameLen] == ':') {
+      const char *v = line + nameLen + 1;
+      const char *vend = line + lineLen;
+      while (v < vend && (*v == ' ' || *v == '\t')) v++;
+      while (vend > v && (vend[-1] == ' ' || vend[-1] == '\t')) vend--;
+      if ((size_t)(vend - v) == strlen(value) && !strncasecmp(v, value, strlen(value)))
+        return true;
+    }
+    if (!eol) break;
+    line = eol + 2;
+  }
+  return false;
 }
 
 /* ==================== Build response string ==================== */
@@ -763,9 +805,125 @@ static const char *httpContentTypeFor(const char *path) {
   return "application/octet-stream";
 }
 
+/* Segmen path tersembunyi (`.env`, `.git`, `.rupa-format`) tidak pernah
+ * disajikan, walaupun berada di dalam direktori mount. */
+static bool httpStaticHiddenSegment(const char *rel) {
+  for (const char *p = rel; *p;) {
+    while (*p == '/') p++;
+    if (!*p) break;
+    if (*p == '.') return true;
+    const char *slash = strchr(p, '/');
+    if (!slash) break;
+    p = slash;
+  }
+  return false;
+}
+
+/* Whitelist ekstensi aset publik. Hanya file di daftar ini yang boleh
+ * dilayani mount statis (`rupa go dev`) dan ikut diemisi `rupa go build`.
+ * Data sensitif seperti `data/app.db`, `.spec`, atau `.env` tidak bocor
+ * lewat URL hanya karena berada di akar project. */
+static bool httpStaticExtAllowed(const char *name) {
+  static const char *allowed[] = {
+      ".html", ".htm",  ".css",  ".js",   ".mjs",  ".json", ".map",
+      ".svg",  ".webp", ".png",  ".jpg",  ".jpeg", ".gif",  ".ico",
+      ".avif", ".bmp",  ".woff", ".woff2", ".ttf", ".otf",  ".eot",
+      ".txt",  ".xml",  ".webmanifest", ".wasm", ".mp4", ".webm",
+      ".mp3",  ".wav",  ".ogg",  ".pdf",  ".php"};
+  const char *ext = strrchr(name, '.');
+  if (!ext || !ext[1]) return false;
+  for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+    if (!strcasecmp(ext, allowed[i])) return true;
+  }
+  return false;
+}
+
+/* Jalankan file .php lewat binary `php` yang terpasang di mesin, lalu
+ * tulis stdout-nya ke respons (Content-Type text/html). Query string
+ * tersedia sebagai $_GET dan request info sebagai $_SERVER. */
+static bool httpRunPhp(const char *full, const HttpRequest *req,
+                       const char *docroot, const char *script_name,
+                       HttpResponse *res) {
+  const char *query = "";
+  const char *qm = req ? strchr(req->path, '?') : NULL;
+  if (qm) query = qm + 1;
+
+  int pipefd[2];
+  if (pipe(pipefd) != 0) {
+    httpRespondStatus(res, 500, "text/plain; charset=utf-8");
+    return true;
+  }
+
+  static const char *wrapper =
+      "parse_str((string)getenv('QUERY_STRING'), $_GET);"
+      "$_REQUEST = $_GET;"
+      "foreach (array('REQUEST_METHOD','QUERY_STRING','REQUEST_URI',"
+      "'SCRIPT_FILENAME','SCRIPT_NAME','DOCUMENT_ROOT','SERVER_SOFTWARE') "
+      "as $k) { $v = getenv($k); if ($v !== false) $_SERVER[$k] = $v; }"
+      "require getenv('SCRIPT_FILENAME');";
+
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(pipefd[0]);
+    close(pipefd[1]);
+    httpRespondStatus(res, 500, "text/plain; charset=utf-8");
+    return true;
+  }
+  if (pid == 0) {
+    close(pipefd[0]);
+    dup2(pipefd[1], STDOUT_FILENO);
+    dup2(pipefd[1], STDERR_FILENO);
+    close(pipefd[1]);
+    char uri[512];
+    snprintf(uri, sizeof(uri), "%s%s%s", script_name, *query ? "?" : "", query);
+    setenv("REQUEST_METHOD", (req && req->method[0]) ? req->method : "GET", 1);
+    setenv("QUERY_STRING", query, 1);
+    setenv("REQUEST_URI", uri, 1);
+    setenv("SCRIPT_FILENAME", full, 1);
+    setenv("SCRIPT_NAME", script_name, 1);
+    setenv("DOCUMENT_ROOT", docroot ? docroot : "", 1);
+    setenv("SERVER_SOFTWARE", "rupa-go-dev", 1);
+    execlp("php", "php", "-d", "display_errors=1", "-r", wrapper, (char *)NULL);
+    _exit(127);
+  }
+
+  close(pipefd[1]);
+  size_t total = 0;
+  while (total < MAX_RESPONSE_SIZE - 1) {
+    ssize_t n = read(pipefd[0], res->body + total, MAX_RESPONSE_SIZE - 1 - total);
+    if (n <= 0) break;
+    total += (size_t)n;
+  }
+  close(pipefd[0]);
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  }
+
+  res->body_len = (int)total;
+  res->body[total] = '\0';
+
+  if (WIFEXITED(status) && WEXITSTATUS(status) == 127) {
+    const char *msg = "php not found";
+    res->status = 500;
+    snprintf(res->status_text, sizeof(res->status_text), "%s", httpStatusText(500));
+    res->headers_len = snprintf(res->headers_buf, MAX_RESPONSE_SIZE,
+                                "Content-Type: text/plain; charset=utf-8\r\n");
+    res->body_len = (int)strlen(msg);
+    memcpy(res->body, msg, (size_t)res->body_len + 1);
+    return true;
+  }
+
+  int code = (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 200 : 500;
+  res->status = code;
+  snprintf(res->status_text, sizeof(res->status_text), "%s", httpStatusText(code));
+  res->headers_len = snprintf(res->headers_buf, MAX_RESPONSE_SIZE,
+                              "Content-Type: text/html; charset=utf-8\r\n");
+  return true;
+}
+
 /* Layani file dari mount statis. Return true bila prefix cocok (termasuk
  * 404 file hilang) — false = bukan wilayah mount, lanjut ke 404 biasa. */
-static bool httpTryStatic(const char *path, HttpResponse *res) {
+static bool httpTryStatic(const char *path, const HttpRequest *req, HttpResponse *res) {
   for (int i = 0; i < staticMountCount; i++) {
     HttpStaticMount *m = &staticMounts[i];
     if (!m->used) continue;
@@ -781,13 +939,78 @@ static bool httpTryStatic(const char *path, HttpResponse *res) {
       httpRespondStatus(res, 404, "text/plain; charset=utf-8");
       return true;
     }
+    /* Dotfile/dotdir (mis. /data/.env) tidak pernah publik. */
+    if (httpStaticHiddenSegment(rel)) {
+      httpRespondStatus(res, 404, "text/plain; charset=utf-8");
+      return true;
+    }
 
     char full[PATH_MAX];
     int written = (*rel)
                       ? snprintf(full, sizeof(full), "%s/%s", m->dir, rel)
-                      : snprintf(full, sizeof(full), "%s/index.html", m->dir);
+                      : snprintf(full, sizeof(full), "%s", m->dir);
     if (written < 0 || written >= (int)sizeof(full)) {
       httpRespondStatus(res, 404, "text/plain; charset=utf-8");
+      return true;
+    }
+
+    /* Direktori (mis. /, /sub, /sub/) → index.html, index.htm, atau
+     * index.php di dalamnya. */
+    struct stat dst;
+    bool is_dir = stat(full, &dst) == 0 && S_ISDIR(dst.st_mode);
+    if (is_dir) {
+      static const char *indexes[] = {"index.html", "index.htm", "index.php"};
+      bool found = false;
+      for (size_t k = 0; k < sizeof(indexes) / sizeof(indexes[0]); k++) {
+        char cand[PATH_MAX];
+        int n = snprintf(cand, sizeof(cand), "%s/%s", full, indexes[k]);
+        if (n < 0 || n >= (int)sizeof(cand)) continue;
+        struct stat ist;
+        if (stat(cand, &ist) == 0 && S_ISREG(ist.st_mode)) {
+          snprintf(full, sizeof(full), "%s", cand);
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        httpRespondStatus(res, 404, "text/plain; charset=utf-8");
+        return true;
+      }
+    }
+
+    /* Whitelist aset publik: `/data/app.db`, `/app/main.rp`, dan file
+     * non-aset lain tidak boleh diunduh lewat URL. Dievaluasi setelah
+     * resolusi index agar direktori tetap bisa membuka index.html/.php. */
+    const char *fname = strrchr(full, '/');
+    fname = fname ? fname + 1 : full;
+    if (!httpStaticExtAllowed(fname)) {
+      httpRespondStatus(res, 404, "text/plain; charset=utf-8");
+      return true;
+    }
+
+    /* File .php → eksekusi lewat binary php di mesin. */
+    size_t flen2 = strlen(full);
+    if (flen2 > 4 && !strcasecmp(full + flen2 - 4, ".php")) {
+      return httpRunPhp(full, req, m->dir, path, res);
+    }
+
+    /* ETag + 304: browser cukup revalidasi, tidak mengunduh ulang file
+     * statis yang tidak berubah (CSS/JS/gambar). */
+    struct stat fst;
+    if (stat(full, &fst) != 0 || !S_ISREG(fst.st_mode)) {
+      httpRespondStatus(res, 404, "text/plain; charset=utf-8");
+      return true;
+    }
+    char etag[64];
+    snprintf(etag, sizeof(etag), "\"%llu-%llu\"", (unsigned long long)fst.st_size,
+             (unsigned long long)(long long)fst.st_mtime);
+    if (httpRequestHeaderHas(req ? req->headers : NULL, "If-None-Match", etag)) {
+      res->status = 304;
+      snprintf(res->status_text, sizeof(res->status_text), "%s", httpStatusText(304));
+      res->body_len = 0;
+      res->body[0] = '\0';
+      res->headers_len = snprintf(res->headers_buf, MAX_RESPONSE_SIZE,
+                                  "ETag: %s\r\nCache-Control: no-cache\r\n", etag);
       return true;
     }
 
@@ -815,7 +1038,9 @@ static bool httpTryStatic(const char *path, HttpResponse *res) {
     res->status = 200;
     snprintf(res->status_text, sizeof(res->status_text), "%s", httpStatusText(200));
     res->headers_len = snprintf(res->headers_buf, MAX_RESPONSE_SIZE,
-                                "Content-Type: %s\r\n", httpContentTypeFor(full));
+                                "Content-Type: %s\r\nETag: %s\r\n"
+                                "Cache-Control: no-cache\r\n",
+                                httpContentTypeFor(full), etag);
     return true;
   }
   return false;
@@ -850,6 +1075,58 @@ static void httpApplyNotFound(HttpResponse *res, RuntimeValue req_val, RuntimeVa
   httpApplyReturnedValue(r, res_val, res);
 }
 
+/* Runtime browser (rupa.dom) yang disajikan di /__rupa/dom.js dengan
+ * versi hash. Browser boleh meng-cache lama karena URL berubah bila isi
+ * berubah. */
+static char *g_runtime_script = NULL;
+static char g_runtime_version[32] = "";
+
+const char *httpRegisterScriptAsset(const char *body) {
+  if (!body) body = "";
+  if (g_runtime_script && strcmp(g_runtime_script, body) == 0)
+    return g_runtime_version;
+  unsigned long long hash = 1469598103934665603ULL;
+  for (const unsigned char *p = (const unsigned char *)body; *p; p++) {
+    hash ^= (unsigned long long)*p;
+    hash *= 1099511628211ULL;
+  }
+  char *copy = strdup(body);
+  if (!copy) return g_runtime_version;
+  free(g_runtime_script);
+  g_runtime_script = copy;
+  snprintf(g_runtime_version, sizeof(g_runtime_version), "%llx", hash);
+  return g_runtime_version;
+}
+
+static bool httpTryRuntimeScript(const char *path, const HttpRequest *req,
+                                 HttpResponse *res) {
+  if (!g_runtime_script || strcmp(path, "/__rupa/dom.js") != 0) return false;
+  char etag[48];
+  snprintf(etag, sizeof(etag), "\"%s\"", g_runtime_version);
+  if (httpRequestHeaderHas(req ? req->headers : NULL, "If-None-Match", etag)) {
+    res->status = 304;
+    snprintf(res->status_text, sizeof(res->status_text), "%s", httpStatusText(304));
+    res->body_len = 0;
+    res->body[0] = '\0';
+    res->headers_len = snprintf(res->headers_buf, MAX_RESPONSE_SIZE,
+                                "ETag: %s\r\nCache-Control: public, max-age=31536000, immutable\r\n",
+                                etag);
+    return true;
+  }
+  size_t len = strlen(g_runtime_script);
+  if (len >= MAX_RESPONSE_SIZE) len = MAX_RESPONSE_SIZE - 1;
+  memcpy(res->body, g_runtime_script, len);
+  res->body[len] = '\0';
+  res->body_len = (int)len;
+  res->status = 200;
+  snprintf(res->status_text, sizeof(res->status_text), "%s", httpStatusText(200));
+  res->headers_len = snprintf(res->headers_buf, MAX_RESPONSE_SIZE,
+                              "Content-Type: application/javascript; charset=utf-8\r\n"
+                              "ETag: %s\r\nCache-Control: public, max-age=31536000, immutable\r\n",
+                              etag);
+  return true;
+}
+
 /* ==================== Process a pending request (called from main thread) ==================== */
 static void processRequest(PendingRequest *pr) {
   ServerEntry *server = &serverTable[pr->server_id];
@@ -864,6 +1141,7 @@ static void processRequest(PendingRequest *pr) {
   if (q) *q = '\0';
 
   HttpResponse *res = &pr->response;
+  if (!strcmp(req.method, "GET") && httpTryRuntimeScript(route_path, &req, res)) return;
   RuntimeValue params = valueObject(NULL);
   RuntimeValue req_val = httpBuildReqObject(&req);
   RuntimeValue res_val = httpBuildResObject(res);
@@ -888,7 +1166,7 @@ static void processRequest(PendingRequest *pr) {
         ok = pageRun(route_path, req_val, res_val, NULL);
       if (ok)
         httpApplyResFields(res_val, res);
-      else if (httpTryStatic(route_path, res))
+      else if (httpTryStatic(route_path, &req, res))
         ; /* file statis akar project — sudah mengisi respons */
       else
         httpApplyNotFound(res, req_val, res_val);
@@ -922,7 +1200,7 @@ static void processRequest(PendingRequest *pr) {
           httpApplyReturnedValue(r, res_val, res);
         }
       }
-    } else if (httpTryStatic(route_path, res)) {
+    } else if (httpTryStatic(route_path, &req, res)) {
       /* File statis dari app.static(prefix, dir) — sudah mengisi respons. */
     } else if (server->has_handler) {
       /* createServer(listener): listener menangani semua request. */
@@ -1027,7 +1305,7 @@ static void *serverThread(void *arg) {
       return NULL;
     }
 
-    if (listen(server->server_fd, 10) < 0) {
+    if (listen(server->server_fd, 128) < 0) {
       close(server->server_fd);
       server->server_fd = -1;
       server->running = false;
@@ -1039,6 +1317,10 @@ static void *serverThread(void *arg) {
   while (server->running) {
     int client_fd = accept(server->server_fd, NULL, NULL);
     if (client_fd < 0) break;
+
+    /* Kirim respons tanpa menunggu Nagle/delayed-ACK. */
+    int nodelay = 1;
+    setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
     /* Catat network hanya di `rupa go dev` (runner mematikan mode blokir
      * dan bukan build statis). Server biasa tetap tenang. */
@@ -1061,7 +1343,7 @@ static void *serverThread(void *arg) {
       /* Queue full — send 503 */
       const char *err = "HTTP/1.1 503 Service Unavailable\r\n"
                         "Content-Length: 0\r\nConnection: close\r\n\r\n";
-      send(client_fd, err, (int)strlen(err), 0);
+      httpSendAll(client_fd, err, (int)strlen(err));
       if (devLog) {
         struct timespec logEnd;
         clock_gettime(CLOCK_MONOTONIC, &logEnd);
@@ -1089,7 +1371,7 @@ static void *serverThread(void *arg) {
       char response_buf[MAX_RESPONSE_SIZE];
       bool head_only = strncmp(pr->request, "HEAD ", 5) == 0;
       int len = buildResponseString(&pr->response, response_buf, sizeof(response_buf), head_only);
-      send(client_fd, response_buf, len, 0);
+      httpSendAll(client_fd, response_buf, len);
     }
 
     if (devLog) {
@@ -1303,7 +1585,7 @@ static void buildNormalizeBase(const char *in, char *out, size_t cap) {
 /* mkdir -p. Error diabaikan — fopen akan melaporkan kegagalan sebenarnya. */
 static void buildMkdirP(const char *path) {
   char buf[4096];
-  snprintf(buf, sizeof(buf), "%s", path);
+  rupaCopyStr(buf, sizeof(buf), path);
   size_t len = strlen(buf);
   for (size_t i = 1; i < len; i++) {
     if (buf[i] != '/') continue;
@@ -1734,7 +2016,7 @@ static InterpreterResult appListen(int argc, RuntimeValue *argv, RuntimeEnv *env
     snprintf(msg, sizeof(msg), "app.listen(%d) bind gagal: %s", port, strerror(err));
     return resultFlow(FLOW_ERROR, valueString(msg));
   }
-  if (listen(fd, 16) < 0) {
+  if (listen(fd, 128) < 0) {
     int err = errno;
     close(fd);
     char msg[256];
@@ -1776,22 +2058,17 @@ static InterpreterResult appListen(int argc, RuntimeValue *argv, RuntimeEnv *env
   return resultNormal(valueNumber(appServerId));
 }
 
-/* ==================== dev server default (tanpa serve.rp) ==================== */
+/* ==================== server default (tanpa serve.rp) ==================== */
 
-/* `rupa go dev` tanpa serve.rp: satu app server yang melayani halaman
- * otomatis (`/` → entry app/main.rp atau main.rp, path lain → app/<path>.rp)
- * lalu fallback file statis di akar project. Halaman dijalankan ulang tiap
- * request, jadi perubahan source/komponen langsung terlihat (hot reload).
- * Memblokir sampai proses berhenti. */
-int httpRunDefaultDev(const char *entry, const char *root, int port, bool hotReload) {
-  if (port <= 0 || port > 65535) port = 8000;
-
+/* Siapkan app server default: `/` → entry app/main.rp atau main.rp, path
+ * lain → app/<path>.rp, lalu fallback file statis di akar project. Dipakai
+ * bersama oleh `rupa go dev` (listen + hot reload) dan `rupa go build`
+ * (crawl route lalu emisi statis), supaya keduanya menyajikan halaman yang
+ * sama. Return false bila server app gagal dibuat. */
+static bool httpSetupDefaultApp(const char *entry, const char *root) {
   InterpreterResult created = httpCreateServer(0, NULL, NULL, NULL);
   (void)created;
-  if (appServerId < 0) {
-    fprintf(stderr, "rupa go: default dev server gagal dibuat\n");
-    return 1;
-  }
+  if (appServerId < 0) return false;
 
   serverTable[appServerId].default_dev = true;
   if (entry && *entry)
@@ -1815,9 +2092,23 @@ int httpRunDefaultDev(const char *entry, const char *root, int port, bool hotRel
     m->used = true;
     staticMountCount++;
   }
+  return true;
+}
+
+/* `rupa go dev` tanpa serve.rp: satu app server yang melayani halaman
+ * otomatis dan fallback statis. Halaman dijalankan ulang tiap request, jadi
+ * perubahan source/komponen langsung terlihat (hot reload).
+ * Memblokir sampai proses berhenti. */
+int httpRunDefaultDev(const char *entry, const char *root, int port, bool hotReload) {
+  if (port <= 0 || port > 65535) port = 8000;
+
+  if (!httpSetupDefaultApp(entry, root)) {
+    fprintf(stderr, "rupa go: default dev server gagal dibuat\n");
+    return 1;
+  }
 
   printf("serve: http://127.0.0.1:%d (dev server default — %s)\n", port,
-         (entry && *entry) ? entry : "app/main.rp");
+         (entry && *entry) ? entry : "static files");
   printf("serve: hot reload %s — halaman di-parse ulang tiap request, "
          "Ctrl+C untuk berhenti\n",
          hotReload ? "aktif" : "nonaktif");
@@ -1826,6 +2117,30 @@ int httpRunDefaultDev(const char *entry, const char *root, int port, bool hotRel
   RuntimeValue portArg = valueNumber(port);
   InterpreterResult r = appListen(1, &portArg, NULL, NULL);
   return r.flow == FLOW_ERROR ? 1 : 0;
+}
+
+/* `rupa go build` tanpa serve.rp app/build.rp: crawl halaman dari server
+ * default yang sama dengan `rupa go dev`, lalu tulis HTML/aset ke `dest`.
+ * Tidak pernah membuka listener. */
+int httpRunDefaultBuild(const char *entry, const char *root, const char *dest,
+                        const char *base, int *pagesOut, int *assetsOut) {
+  if (!httpSetupDefaultApp(entry, root)) {
+    fprintf(stderr, "rupa go: default build gagal dibuat\n");
+    return 1;
+  }
+
+  httpSetBuildMode(true);
+  int pages = 0, assets = 0;
+  bool ok = httpBuildStatic(dest, base, &pages, &assets);
+  httpSetBuildMode(false);
+  if (!ok) {
+    fprintf(stderr, "build: emisi statis gagal\n");
+    return 1;
+  }
+  printf("build: %d halaman, %d aset → %s\n", pages, assets, dest);
+  if (pagesOut) *pagesOut = pages;
+  if (assetsOut) *assetsOut = assets;
+  return 0;
 }
 
 /* ==================== app.get/post/put/patch/delete/head/options ===== */

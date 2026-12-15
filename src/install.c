@@ -36,10 +36,10 @@ static int addLocalPackage(const char *packageName, const char *sourcePath, bool
   if (pkgPathExists(archivePath)) {
     snprintf(cmd, MAX_CMD_LENGTH, "mkdir -p \"%s\" && tar xzf \"%s\" -C \"%s\" 2>/dev/null",
              tempDir, archivePath, tempDir);
-    system(cmd);
+    rupaRunShell(cmd);
   } else {
     snprintf(cmd, MAX_CMD_LENGTH, "mkdir -p \"%s\"", tempDir);
-    system(cmd);
+    rupaRunShell(cmd);
   }
 
   char *pkgDir = gccalloc(MAX_PKGDIR_LENGTH, sizeof(char));
@@ -47,13 +47,13 @@ static int addLocalPackage(const char *packageName, const char *sourcePath, bool
   snprintf(pkgDir, MAX_PKGDIR_LENGTH, "%s/%s", tempDir, packageName);
 
   snprintf(cmd, MAX_CMD_LENGTH, "rm -rf \"%s\"", pkgDir);
-  system(cmd);
+  rupaRunShell(cmd);
 
   snprintf(cmd, MAX_CMD_LENGTH, "cp -r \"%s\" \"%s\"", sourcePath, pkgDir);
-  if (system(cmd) != 0) {
+  if (rupaRunShell(cmd) != 0) {
     fprintf(stderr, "Error: Failed to copy package from %s\n", sourcePath);
     snprintf(cmd, MAX_CMD_LENGTH, "rm -rf \"%s\"", tempDir);
-    system(cmd);
+    rupaRunShell(cmd);
     return -1;
   }
 
@@ -72,19 +72,19 @@ static int addLocalPackage(const char *packageName, const char *sourcePath, bool
     strncpy(archiveDir, archivePath, dirLen);
     archiveDir[dirLen] = '\0';
     snprintf(cmd, MAX_CMD_LENGTH, "mkdir -p \"%s\"", archiveDir);
-    system(cmd);
+    rupaRunShell(cmd);
   }
 
   snprintf(cmd, MAX_CMD_LENGTH, "tar czf \"%s\" -C \"%s\" .", archivePath, tempDir);
-  if (system(cmd) != 0) {
+  if (rupaRunShell(cmd) != 0) {
     fprintf(stderr, "Error: Failed to create archive\n");
     snprintf(cmd, MAX_CMD_LENGTH, "rm -rf \"%s\"", tempDir);
-    system(cmd);
+    rupaRunShell(cmd);
     return -1;
   }
 
   snprintf(cmd, MAX_CMD_LENGTH, "rm -rf \"%s\"", tempDir);
-  system(cmd);
+  rupaRunShell(cmd);
 
   printf("Package '%s' (v%s) added to %s.\n", packageName, version, global ? "global" : "local");
 
@@ -107,7 +107,7 @@ static int removeLocalPackage(const char *packageName, bool global) {
   char cmd[MAX_CMD_LENGTH];
   snprintf(cmd, MAX_CMD_LENGTH, "mkdir -p \"%s\" && tar xzf \"%s\" -C \"%s\" 2>/dev/null", tempDir,
            archivePath, tempDir);
-  system(cmd);
+  rupaRunShell(cmd);
 
   char *pkgDir = gccalloc(MAX_PKGDIR_LENGTH, sizeof(char));
 
@@ -116,18 +116,18 @@ static int removeLocalPackage(const char *packageName, bool global) {
   if (stat(pkgDir, &st) != 0 || !S_ISDIR(st.st_mode)) {
     fprintf(stderr, "Package '%s' not found.\n", packageName);
     snprintf(cmd, MAX_CMD_LENGTH, "rm -rf \"%s\"", tempDir);
-    system(cmd);
+    rupaRunShell(cmd);
     return 1;
   }
 
   snprintf(cmd, MAX_CMD_LENGTH, "rm -rf \"%s\"", pkgDir);
-  system(cmd);
+  rupaRunShell(cmd);
 
   snprintf(cmd, MAX_CMD_LENGTH, "tar czf \"%s\" -C \"%s\" .", archivePath, tempDir);
-  system(cmd);
+  rupaRunShell(cmd);
 
   snprintf(cmd, MAX_CMD_LENGTH, "rm -rf \"%s\"", tempDir);
-  system(cmd);
+  rupaRunShell(cmd);
 
   printf("Package '%s' removed.\n", packageName);
 

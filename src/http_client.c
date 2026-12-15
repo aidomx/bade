@@ -60,7 +60,11 @@ InterpreterResult httpRequest(int argc, RuntimeValue *argv, RuntimeEnv *env, Err
   fseek(f, 0, SEEK_SET);
 
   char *content = gcmall(fsize + 1);
-  fread(content, 1, fsize, f);
+  if (fsize < 0 || fread(content, 1, (size_t)fsize, f) != (size_t)fsize) {
+    fclose(f);
+    unlink(tmpfile);
+    return resultFlow(FLOW_ERROR, valueString("Failed to read response"));
+  }
   content[fsize] = '\0';
   fclose(f);
   unlink(tmpfile);

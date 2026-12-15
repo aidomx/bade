@@ -1,3 +1,4 @@
+#include <bade.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -5,6 +6,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* Nilai manager sengaja berbeda dari default core (include/core/limit.h,
+ * manifest.h): arsip/tmpdir/perintah shell manager lebih besar. Di-#undef
+ * eksplisit agar override ini jelas, bukan redefinisi tak sengaja. */
+#undef LOCAL_ARCHIVE
+#undef MAX_TMPDIR_LENGTH
+#undef MAX_PKGDIR_LENGTH
+#undef MAX_CMD_LENGTH
+#undef MAX_VERSIONFILE_LENGTH
 #define LOCAL_ARCHIVE "modules/rupa_modules"
 #define GLOBAL_ARCHIVE "~/.rupa/rupa_modules"
 #define MAX_TMPDIR_LENGTH 4096
@@ -34,7 +43,7 @@ static char *findArchive(const char *base) {
   }
   for (int i = 0; ARCHIVE_EXTS[i]; i++) {
     char cand[MAX_TMPDIR_LENGTH];
-    snprintf(cand, sizeof(cand), "%s%s", base, ARCHIVE_EXTS[i]);
+    rupaCat3(cand, sizeof(cand), base, NULL, ARCHIVE_EXTS[i]);
     if (pathExists(cand)) {
       char *found = malloc(strlen(cand) + 1);
       if (!found) return NULL;
@@ -85,14 +94,14 @@ static int archiveExtract(const char *archivePath, const char *dir) {
   char cmd[MAX_CMD_LENGTH];
   snprintf(cmd, sizeof(cmd), "mkdir -p \"%s\" && tar %s \"%s\" -C \"%s\" 2>/dev/null",
            dir, archiveReadFlags(archivePath), archivePath, dir);
-  return system(cmd);
+  return rupaRunShell(cmd);
 }
 
 static int archiveWrite(const char *archivePath, const char *dir) {
   char cmd[MAX_CMD_LENGTH];
   snprintf(cmd, sizeof(cmd), "tar %s \"%s\" -C \"%s\" .", archiveWriteFlags(archivePath),
            archivePath, dir);
-  return system(cmd);
+  return rupaRunShell(cmd);
 }
 
 static int ensureArchiveParent(const char *archivePath) {
@@ -107,7 +116,7 @@ static int ensureArchiveParent(const char *archivePath) {
 
   char cmd[MAX_CMD_LENGTH];
   snprintf(cmd, sizeof(cmd), "mkdir -p \"%s\"", dir);
-  return system(cmd) == 0 ? 0 : 1;
+  return rupaRunShell(cmd) == 0 ? 0 : 1;
 }
 
 static int archiveAdd(const char *packageName, const char *sourcePath,
@@ -131,12 +140,12 @@ static int archiveAdd(const char *packageName, const char *sourcePath,
   if (n < 0 || n >= (int)sizeof(pkgDir)) goto fail;
 
   snprintf(cmd, sizeof(cmd), "rm -rf \"%s\" && mkdir -p \"%s\"", tempDir, tempDir);
-  if (system(cmd) != 0) goto fail;
+  if (rupaRunShell(cmd) != 0) goto fail;
 
   if (pathExists(archivePath) && archiveExtract(archivePath, tempDir) != 0) goto fail;
 
   snprintf(cmd, sizeof(cmd), "rm -rf \"%s\" && cp -r \"%s\" \"%s\"", pkgDir, sourcePath, pkgDir);
-  if (system(cmd) != 0) {
+  if (rupaRunShell(cmd) != 0) {
     fprintf(stderr, "Error: failed to copy module from %s\n", sourcePath);
     goto fail;
   }
@@ -159,13 +168,13 @@ static int archiveAdd(const char *packageName, const char *sourcePath,
   printf("Module '%s' (v%s) added to %s.\n", packageName,
          version && *version ? version : "1.0.0", global ? "global" : "local");
   snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", tempDir);
-  system(cmd);
+  rupaRunShell(cmd);
   free(archiveResolved);
   return 0;
 
 fail:
   snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", tempDir);
-  system(cmd);
+  rupaRunShell(cmd);
   free(archiveResolved);
   return 1;
 }
@@ -190,7 +199,7 @@ static int archiveRemove(const char *packageName, bool global) {
   if (n < 0 || n >= (int)sizeof(pkgDir)) goto fail;
 
   snprintf(cmd, sizeof(cmd), "rm -rf \"%s\" && mkdir -p \"%s\"", tempDir, tempDir);
-  if (system(cmd) != 0 || archiveExtract(archivePath, tempDir) != 0) goto fail;
+  if (rupaRunShell(cmd) != 0 || archiveExtract(archivePath, tempDir) != 0) goto fail;
 
   struct stat st;
   if (stat(pkgDir, &st) != 0 || !S_ISDIR(st.st_mode)) {
@@ -199,17 +208,17 @@ static int archiveRemove(const char *packageName, bool global) {
   }
 
   snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", pkgDir);
-  if (system(cmd) != 0 || archiveWrite(archivePath, tempDir) != 0) goto fail;
+  if (rupaRunShell(cmd) != 0 || archiveWrite(archivePath, tempDir) != 0) goto fail;
 
   printf("Module '%s' removed.\n", packageName);
   snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", tempDir);
-  system(cmd);
+  rupaRunShell(cmd);
   free(archiveResolved);
   return 0;
 
 fail:
   snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", tempDir);
-  system(cmd);
+  rupaRunShell(cmd);
   free(archiveResolved);
   return 1;
 }

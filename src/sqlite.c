@@ -8,11 +8,9 @@
  * sqlite — driver SQLite native.
  *
  * Modul ini adalah backend nyata untuk `db.open("sqlite://...")`. API
- * sengaja stateless per panggilan: setiap exec/query/ping membuka file
- * lalu menutupnya lagi. Untuk aplikasi halaman/dev server itu cukup dan
- * tidak menyimpan handle lintas request (yang bisa basi setelah file
- * database diganti). Paket `rupamod/database` membungkusnya menjadi
- * method pada object koneksi:
+ * tetap stateless per panggilan, tetapi koneksi file dipakai ulang lewat
+ * pool kecil per path (handle dibuka ulang bila inode file berubah).
+ * Paket `rupamod/database` membungkusnya menjadi method pada object koneksi:
  *
  *   c = db.open("sqlite://data/app.db")
  *   c.exec("CREATE TABLE ...")
@@ -38,10 +36,43 @@ static void sqliteMkdirParents(const char *path) {
   }
 }
 
+/* Koneksi SQLite dipakai ulang per path (bukan buka/tutup tiap query).
+ * Handle dibuang bila file database diganti/di-unlink (inode berubah),
+ * jadi data yang dibaca tetap file terbaru. */
+#define SQLITE_POOL_MAX 8
+
+typedef struct {
+  bool used;
+  char *path;
+  sqlite3 *db;
+  dev_t dev;
+  ino_t ino;
+} SqlitePoolEntry;
+
+static SqlitePoolEntry g_sqlite_pool[SQLITE_POOL_MAX];
+static int g_sqlite_next = 0;
+
+static void sqlitePoolDrop(SqlitePoolEntry *entry) {
+  if (!entry || !entry->used) return;
+  if (entry->db) sqlite3_close(entry->db);
+  free(entry->path);
+  memset(entry, 0, sizeof(*entry));
+}
+
 static sqlite3 *sqliteOpenPath(const char *path, char *err, size_t errcap) {
   if (!path || !*path) {
     if (err) snprintf(err, errcap, "sqlite path is empty");
     return NULL;
+  }
+
+  struct stat st;
+  bool haveStat = stat(path, &st) == 0;
+  for (int i = 0; i < SQLITE_POOL_MAX; i++) {
+    SqlitePoolEntry *e = &g_sqlite_pool[i];
+    if (!e->used || strcmp(e->path, path) != 0) continue;
+    if (haveStat && e->dev == st.st_dev && e->ino == st.st_ino) return e->db;
+    sqlitePoolDrop(e);
+    break;
   }
 
   sqliteMkdirParents(path);
@@ -56,6 +87,34 @@ static sqlite3 *sqliteOpenPath(const char *path, char *err, size_t errcap) {
 
   /* Hindari SQLITE_BUSY sesaat saat dev server menerima request paralel. */
   sqlite3_busy_timeout(db, 3000);
+
+  int slot = -1;
+  for (int i = 0; i < SQLITE_POOL_MAX; i++) {
+    if (!g_sqlite_pool[i].used) {
+      slot = i;
+      break;
+    }
+  }
+  if (slot < 0) {
+    slot = g_sqlite_next;
+    g_sqlite_next = (g_sqlite_next + 1) % SQLITE_POOL_MAX;
+    sqlitePoolDrop(&g_sqlite_pool[slot]);
+  }
+  SqlitePoolEntry *e = &g_sqlite_pool[slot];
+  e->path = strdup(path);
+  if (!e->path) {
+    sqlite3_close(db);
+    return NULL;
+  }
+  e->db = db;
+  e->used = true;
+  if (stat(path, &st) == 0) {
+    e->dev = st.st_dev;
+    e->ino = st.st_ino;
+  } else {
+    e->dev = 0;
+    e->ino = 0;
+  }
   return db;
 }
 
@@ -182,8 +241,6 @@ static InterpreterResult sqliteExecNative(int argc, RuntimeValue *argv, RuntimeE
     params = valueNull();
   }
 
-  sqlite3_close(db);
-
   RuntimeValue obj = valueObject(NULL);
   valueObjectSet(&obj, "ok", valueBoolean(ok));
   valueObjectSet(&obj, "changes", valueNumber(changes));
@@ -213,7 +270,6 @@ static InterpreterResult sqliteQueryNative(int argc, RuntimeValue *argv, Runtime
   int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
   if (rc != SQLITE_OK) {
     snprintf(errbuf, sizeof(errbuf), "%s", sqlite3_errmsg(db));
-    sqlite3_close(db);
     return resultNormal(sqliteErrorResult(errbuf));
   }
 
@@ -256,7 +312,6 @@ static InterpreterResult sqliteQueryNative(int argc, RuntimeValue *argv, Runtime
   }
 
   sqlite3_finalize(stmt);
-  sqlite3_close(db);
 
   RuntimeValue obj = valueObject(NULL);
   valueObjectSet(&obj, "ok", valueBoolean(ok));
@@ -281,7 +336,6 @@ static InterpreterResult sqlitePingNative(int argc, RuntimeValue *argv, RuntimeE
 
   int rc = sqlite3_exec(db, "SELECT 1;", NULL, NULL, NULL);
   if (rc != SQLITE_OK) snprintf(errbuf, sizeof(errbuf), "%s", sqlite3_errmsg(db));
-  sqlite3_close(db);
 
   RuntimeValue obj = valueObject(NULL);
   valueObjectSet(&obj, "ok", valueBoolean(rc == SQLITE_OK));
