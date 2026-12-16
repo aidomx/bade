@@ -50,8 +50,8 @@ static RuntimeValue specPortValue(const char *s) {
 /* Helper rupa go: bangun object settings bertag dari GoSpec. */
 RuntimeValue specModuleBuild(const char *host, const char *port, const char *protocol,
                              const char *dbhost, const char *dbport, const char *dbname,
-                             const char *dbuser, const char *domain, const char *root,
-                             const char *viewEngine, const char *buildDest,
+                             const char *dbuser, const char *secretKey, const char *domain,
+                             const char *root, const char *viewEngine, const char *buildDest,
                              const char *buildBase) {
   RuntimeValue settings = valueObject(NULL);
   valueObjectSet(&settings, "host", valueString(host ? host : "-"));
@@ -61,6 +61,10 @@ RuntimeValue specModuleBuild(const char *host, const char *port, const char *pro
   valueObjectSet(&settings, "dbport", specPortValue(dbport));
   valueObjectSet(&settings, "dbname", valueString(dbname ? dbname : "-"));
   valueObjectSet(&settings, "dbuser", valueString(dbuser ? dbuser : "-"));
+  /* secretKey sengaja null bila tidak diisi / placeholder '-', supaya
+   * modul session bisa menolak jalan tanpa key (bukan memakai '-' palsu). */
+  bool hasSecret = secretKey && *secretKey && strcmp(secretKey, "-") != 0;
+  valueObjectSet(&settings, "secretKey", hasSecret ? valueString(secretKey) : valueNull());
   specTagObject(&settings);
 
   RuntimeValue mod = valueObject(NULL);

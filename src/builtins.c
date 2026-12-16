@@ -140,6 +140,39 @@ static InterpreterResult builtinToString(int argc, RuntimeValue *argv, RuntimeEn
   }
 }
 
+/* ==================== random() ==================== */
+/* Angka acak decimal 0 <= x < 1. Ambil 53 bit dari /dev/urandom supaya
+ * unpredictabel; fallback ke rand() bila sumber OS tidak tersedia. */
+
+static InterpreterResult builtinRandom(int argc, RuntimeValue *argv, RuntimeEnv *env,
+                                       Error *error) {
+  (void)argc;
+  (void)argv;
+  (void)env;
+  (void)error;
+
+  uint64_t bits = 0;
+  bool ok = false;
+
+  FILE *fp = fopen("/dev/urandom", "rb");
+  if (fp) {
+    ok = fread(&bits, 1, sizeof(bits), fp) == sizeof(bits);
+    fclose(fp);
+  }
+
+  if (!ok) {
+    static bool seeded = false;
+    if (!seeded) {
+      srand((unsigned int)(time(NULL) ^ (uintptr_t)&bits));
+      seeded = true;
+    }
+    bits = ((uint64_t)(unsigned int)rand() << 32) | (unsigned int)rand();
+  }
+
+  double value = (double)(bits >> 11) * (1.0 / 9007199254740992.0);
+  return resultNormal(valueDecimal(value));
+}
+
 /* ==================== _runtimeScript(body) ==================== */
 /* Daftarkan runtime browser untuk GET /__rupa/dom.js; kembalikan versi hash. */
 extern const char *httpRegisterScriptAsset(const char *body);
@@ -214,6 +247,7 @@ void builtinsInit(RuntimeEnv *env) {
   semSet(env, "isNull", valueNativeFunction("isNull", builtinIsNull, 1));
   semSet(env, "toNumber", valueNativeFunction("toNumber", builtinToNumber, 1));
   semSet(env, "toString", valueNativeFunction("toString", builtinToString, 1));
+  semSet(env, "random", valueNativeFunction("random", builtinRandom, 0));
   /* modhelp(module?, NO_PRETTY?) — info ekspor modul stdlib sebagai JSON. */
   semSet(env, "modhelp", valueNativeFunction("modhelp", builtinModhelp, 1));
   /* Internal: handler marker @event:target untuk rupa.dom. */
