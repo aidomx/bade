@@ -140,7 +140,41 @@ typedef struct {
   int headers_len;
   char *body;
   int body_len;
+  size_t body_cap; /* kapasitas body (byte); tumbuh untuk respons besar */
 } HttpResponse;
+
+/* Body respons tidak dibatasi MAX_RESPONSE_SIZE: halaman dokumentasi
+ * (markdown + layout) bisa jauh di atas 64 KiB. Buffer awal tetap
+ * MAX_RESPONSE_SIZE, lalu tumbuh dua kali lipat saat diperlukan. */
+static bool httpBodyReserve(HttpResponse *res, size_t need) {
+  if (!res) return false;
+  if (need <= res->body_cap) return true;
+
+  size_t cap = res->body_cap ? res->body_cap : (size_t)MAX_RESPONSE_SIZE;
+  while (cap < need) {
+    if (cap > (size_t)INT_MAX / 2) {
+      cap = need;
+      break;
+    }
+    cap *= 2;
+  }
+
+  char *grown = realloc(res->body, cap);
+  if (!grown) return false;
+  res->body = grown;
+  res->body_cap = cap;
+  return true;
+}
+
+/* Salin body utuh; menggantikan body sebelumnya. */
+static bool httpBodyAssign(HttpResponse *res, const char *data, size_t len) {
+  if (!res || len > (size_t)INT_MAX - 1) return false;
+  if (!httpBodyReserve(res, len + 1)) return false;
+  if (data && len > 0) memcpy(res->body, data, len);
+  res->body[len] = '\0';
+  res->body_len = (int)len;
+  return true;
+}
 
 /* ==================== Request Queue ==================== */
 #define MAX_PENDING 64
@@ -179,12 +213,12 @@ static PendingRequest *enqueueRequest(int client_fd, int server_id, const char *
       memset(&pr->response, 0, sizeof(HttpResponse));
       pr->request = gcmall(MAX_REQUEST_SIZE);
       pr->response.headers_buf = gcmall(MAX_RESPONSE_SIZE);
-      pr->response.body = gcmall(MAX_RESPONSE_SIZE);
+      pr->response.body = malloc(MAX_RESPONSE_SIZE);
 
       if (!pr->request || !pr->response.headers_buf || !pr->response.body) {
         gcfree(pr->request);
         gcfree(pr->response.headers_buf);
-        gcfree(pr->response.body);
+        free(pr->response.body);
       }
 
       pr->in_use = true;
@@ -196,6 +230,7 @@ static PendingRequest *enqueueRequest(int client_fd, int server_id, const char *
       pr->request[pr->request_len] = '\0';
       pr->response.status = 200;
       strcpy(pr->response.status_text, "OK");
+      pr->response.body_cap = MAX_RESPONSE_SIZE;
       /* body kosong harus NUL di awal: res.json()/res.send() menulis body
        * langsung, sedangkan object `res` menyimpan snapshot valueString(
        * body) saat dibuat — snapshot berisi sampah akan menimpa body itu. */
@@ -334,26 +369,33 @@ static InterpreterResult resJson(int argc, RuntimeValue *argv, RuntimeEnv *env, 
       snprintf(res->headers_buf, MAX_RESPONSE_SIZE, "Content-Type: application/json\r\n");
 
   if (argv[0].type == VALUE_STRING && argv[0].as.string) {
-    res->body_len = snprintf(res->body, MAX_RESPONSE_SIZE, "\"%s\"", argv[0].as.string);
+    size_t len = strlen(argv[0].as.string);
+    if (!httpBodyReserve(res, len + 3))
+      return resultFlow(FLOW_ERROR, valueString("Response body too large"));
+    int written = snprintf(res->body, res->body_cap, "\"%s\"", argv[0].as.string);
+    if (written < 0 || (size_t)written >= res->body_cap)
+      return resultFlow(FLOW_ERROR, valueString("Response body too large"));
+    res->body_len = written;
   } else if (argv[0].type == VALUE_NUMBER) {
-    res->body_len = snprintf(res->body, MAX_RESPONSE_SIZE, "%lld", argv[0].as.number);
+    char text[64];
+    int written = snprintf(text, sizeof(text), "%lld", argv[0].as.number);
+    if (written < 0 || !httpBodyAssign(res, text, (size_t)written))
+      return resultFlow(FLOW_ERROR, valueString("Response body too large"));
   } else if (argv[0].type == VALUE_BOOLEAN) {
-    res->body_len =
-        snprintf(res->body, MAX_RESPONSE_SIZE, "%s", argv[0].as.boolean ? "true" : "false");
+    const char *text = argv[0].as.boolean ? "true" : "false";
+    if (!httpBodyAssign(res, text, strlen(text)))
+      return resultFlow(FLOW_ERROR, valueString("Response body too large"));
   } else if (argv[0].type == VALUE_NULL) {
-    res->body_len = snprintf(res->body, MAX_RESPONSE_SIZE, "null");
+    if (!httpBodyAssign(res, "null", 4))
+      return resultFlow(FLOW_ERROR, valueString("Response body too large"));
   } else {
     InterpreterResult jr = jsonStringify(1, argv, NULL, NULL);
     if (jr.flow == FLOW_NORMAL && jr.value.type == VALUE_STRING && jr.value.as.string) {
-      res->body_len = (int)strlen(jr.value.as.string);
-      if (res->body_len >= MAX_RESPONSE_SIZE) res->body_len = MAX_RESPONSE_SIZE - 1;
-      memcpy(res->body, jr.value.as.string, res->body_len);
-      res->body[res->body_len] = '\0';
+      if (!httpBodyAssign(res, jr.value.as.string, strlen(jr.value.as.string)))
+        return resultFlow(FLOW_ERROR, valueString("Response body too large"));
     }
   }
 
-  if (res->body_len < 0 || res->body_len >= MAX_RESPONSE_SIZE)
-    return resultFlow(FLOW_ERROR, valueString("Response body too large"));
   return resultNormal(valueNull());
 }
 
@@ -369,10 +411,8 @@ static InterpreterResult resSend(int argc, RuntimeValue *argv, RuntimeEnv *env, 
 
   if (argv[0].type == VALUE_STRING && argv[0].as.string) {
     HttpResponse *res = &pr->response;
-    res->body_len = (int)strlen(argv[0].as.string);
-    if (res->body_len >= MAX_RESPONSE_SIZE) res->body_len = MAX_RESPONSE_SIZE - 1;
-    memcpy(res->body, argv[0].as.string, (size_t)res->body_len);
-    res->body[res->body_len] = '\0';
+    if (!httpBodyAssign(res, argv[0].as.string, strlen(argv[0].as.string)))
+      return resultFlow(FLOW_ERROR, valueString("Response body too large"));
     return resultNormal(valueNull());
   }
   return resJson(1, argv, env, error);
@@ -418,30 +458,38 @@ static bool httpRequestHeaderHas(const char *headers, const char *name, const ch
 }
 
 /* ==================== Build response string ==================== */
-static int buildResponseString(HttpResponse *res, char *buf, int bufsize, bool head_only) {
+/* Susun header + body dalam satu buffer dinamis (bukan buffer tetap):
+ * body halaman bisa melebihi MAX_RESPONSE_SIZE. Return malloc-owned buffer
+ * atau NULL bila OOM; panjang ditulis ke *out_len. */
+static char *buildResponseString(HttpResponse *res, int *out_len, bool head_only) {
   int header_len = res->headers_len;
   if (header_len > 0 && res->headers_buf[header_len - 2] == '\r') header_len -= 2;
 
-  int len = snprintf(buf, bufsize,
+  size_t body_len = head_only ? 0 : (res->body_len > 0 ? (size_t)res->body_len : 0);
+  size_t cap = (size_t)header_len + body_len + 256;
+  char *buf = malloc(cap);
+  if (!buf) return NULL;
+
+  int len = snprintf(buf, cap,
                      "HTTP/1.1 %d %s\r\n"
                      "%.*s\r\n"
                      "Content-Length: %d\r\n"
                      "Connection: close\r\n"
                      "\r\n",
                      res->status, res->status_text, header_len, res->headers_buf, res->body_len);
-
-  if (len + res->body_len >= bufsize) res->body_len = bufsize - len - 1;
-
-  /* HEAD: header saja, Content-Length tetap panjang body sebenarnya. */
-  if (head_only) {
-    buf[len] = '\0';
-    return len;
+  if (len < 0 || (size_t)len + body_len + 1 > cap) {
+    free(buf);
+    return NULL;
   }
 
-  memcpy(buf + len, res->body, res->body_len);
-  len += res->body_len;
+  /* HEAD: header saja, Content-Length tetap panjang body sebenarnya. */
+  if (body_len > 0) {
+    memcpy(buf + len, res->body, body_len);
+    len += (int)body_len;
+  }
   buf[len] = '\0';
-  return len;
+  *out_len = len;
+  return buf;
 }
 
 /* ==================== Route table (http.createServer) ==================== */
@@ -703,22 +751,15 @@ static void httpApplyResFields(RuntimeValue res_val, HttpResponse *res) {
   RuntimeValue body_val;
   if (valueObjectGet(res_val, "body", &body_val) && body_val.type == VALUE_STRING &&
       body_val.as.string && body_val.as.string[0] != '\0') {
-    res->body_len = (int)strlen(body_val.as.string);
-    if (res->body_len >= MAX_RESPONSE_SIZE) res->body_len = MAX_RESPONSE_SIZE - 1;
-    memcpy(res->body, body_val.as.string, res->body_len);
-    res->body[res->body_len] = '\0';
+    (void)httpBodyAssign(res, body_val.as.string, strlen(body_val.as.string));
   } else if (valueObjectGet(res_val, "body", &body_val) &&
              (body_val.type == VALUE_OBJECT || body_val.type == VALUE_ARRAY ||
               body_val.type == VALUE_NUMBER || body_val.type == VALUE_DECIMAL ||
               body_val.type == VALUE_BOOLEAN)) {
     /* `res.body = { ... }` — serialisasi JSON seperti body hasil main. */
     InterpreterResult jr = jsonStringify(1, &body_val, NULL, NULL);
-    if (jr.flow == FLOW_NORMAL && jr.value.type == VALUE_STRING && jr.value.as.string) {
-      res->body_len = (int)strlen(jr.value.as.string);
-      if (res->body_len >= MAX_RESPONSE_SIZE) res->body_len = MAX_RESPONSE_SIZE - 1;
-      memcpy(res->body, jr.value.as.string, res->body_len);
-      res->body[res->body_len] = '\0';
-    }
+    if (jr.flow == FLOW_NORMAL && jr.value.type == VALUE_STRING && jr.value.as.string)
+      (void)httpBodyAssign(res, jr.value.as.string, strlen(jr.value.as.string));
   }
 
   /* Hasil halaman berupa object { status, location, contentType, body }
@@ -777,10 +818,7 @@ static void httpApplyReturnedValue(InterpreterResult r, RuntimeValue res_val, Ht
   if (valueObjectGet(res_val, "body", &body) && body.type == VALUE_STRING && body.as.string &&
       body.as.string[0])
     return;
-  res->body_len = (int)strlen(r.value.as.string);
-  if (res->body_len >= MAX_RESPONSE_SIZE) res->body_len = MAX_RESPONSE_SIZE - 1;
-  memcpy(res->body, r.value.as.string, (size_t)res->body_len);
-  res->body[res->body_len] = '\0';
+  (void)httpBodyAssign(res, r.value.as.string, strlen(r.value.as.string));
 }
 
 static void httpRespondStatus(HttpResponse *res, int code, const char *content_type);
@@ -889,8 +927,11 @@ static bool httpRunPhp(const char *full, const HttpRequest *req,
 
   close(pipefd[1]);
   size_t total = 0;
-  while (total < MAX_RESPONSE_SIZE - 1) {
-    ssize_t n = read(pipefd[0], res->body + total, MAX_RESPONSE_SIZE - 1 - total);
+  for (;;) {
+    if (!httpBodyReserve(res, total + 4096)) break;
+    size_t room = res->body_cap - total - 1;
+    if (room == 0) break;
+    ssize_t n = read(pipefd[0], res->body + total, room);
     if (n <= 0) break;
     total += (size_t)n;
   }
@@ -899,8 +940,10 @@ static bool httpRunPhp(const char *full, const HttpRequest *req,
   while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
   }
 
-  res->body_len = (int)total;
-  res->body[total] = '\0';
+  if (httpBodyReserve(res, total + 1)) {
+    res->body[total] = '\0';
+    res->body_len = (int)total;
+  }
 
   if (WIFEXITED(status) && WEXITSTATUS(status) == 127) {
     const char *msg = "php not found";
@@ -908,8 +951,7 @@ static bool httpRunPhp(const char *full, const HttpRequest *req,
     snprintf(res->status_text, sizeof(res->status_text), "%s", httpStatusText(500));
     res->headers_len = snprintf(res->headers_buf, MAX_RESPONSE_SIZE,
                                 "Content-Type: text/plain; charset=utf-8\r\n");
-    res->body_len = (int)strlen(msg);
-    memcpy(res->body, msg, (size_t)res->body_len + 1);
+    (void)httpBodyAssign(res, msg, strlen(msg));
     return true;
   }
 
@@ -1026,7 +1068,7 @@ static bool httpTryStatic(const char *path, const HttpRequest *req, HttpResponse
     }
     long size = ftell(file);
     rewind(file);
-    if (size < 0 || size >= MAX_RESPONSE_SIZE) {
+    if (size < 0 || size > (long)INT_MAX - 1 || !httpBodyReserve(res, (size_t)size + 1)) {
       fclose(file);
       httpRespondStatus(res, 404, "text/plain; charset=utf-8");
       return true;
@@ -1053,9 +1095,7 @@ static void httpRespondStatus(HttpResponse *res, int code, const char *content_t
   res->headers_len =
       snprintf(res->headers_buf, MAX_RESPONSE_SIZE, "Content-Type: %s\r\n", content_type);
   const char *body = httpStatusText(code);
-  res->body_len = (int)strlen(body);
-  memcpy(res->body, body, (size_t)res->body_len);
-  res->body[res->body_len] = '\0';
+  (void)httpBodyAssign(res, body, strlen(body));
 }
 
 /* 404: handler kustom (bila ada) atau body bawaan. Status awal 404 supaya
@@ -1114,10 +1154,10 @@ static bool httpTryRuntimeScript(const char *path, const HttpRequest *req,
     return true;
   }
   size_t len = strlen(g_runtime_script);
-  if (len >= MAX_RESPONSE_SIZE) len = MAX_RESPONSE_SIZE - 1;
-  memcpy(res->body, g_runtime_script, len);
-  res->body[len] = '\0';
-  res->body_len = (int)len;
+  if (!httpBodyAssign(res, g_runtime_script, len)) {
+    httpRespondStatus(res, 500, "text/plain; charset=utf-8");
+    return true;
+  }
   res->status = 200;
   snprintf(res->status_text, sizeof(res->status_text), "%s", httpStatusText(200));
   res->headers_len = snprintf(res->headers_buf, MAX_RESPONSE_SIZE,
@@ -1227,8 +1267,7 @@ static void processRequest(PendingRequest *pr) {
       httpApplyResFields(res_val, res);
   } else {
     const char *msg = "Hello from Rupa HTTP Server!";
-    res->body_len = (int)strlen(msg);
-    strcpy(res->body, msg);
+    (void)httpBodyAssign(res, msg, strlen(msg));
   }
 }
 
@@ -1368,10 +1407,13 @@ static void *serverThread(void *arg) {
 
     /* Send response — HEAD hanya header (Content-Length tetap benar). */
     if (pr->response_ready) {
-      char response_buf[MAX_RESPONSE_SIZE];
       bool head_only = strncmp(pr->request, "HEAD ", 5) == 0;
-      int len = buildResponseString(&pr->response, response_buf, sizeof(response_buf), head_only);
-      httpSendAll(client_fd, response_buf, len);
+      int len = 0;
+      char *response_buf = buildResponseString(&pr->response, &len, head_only);
+      if (response_buf) {
+        httpSendAll(client_fd, response_buf, len);
+        free(response_buf);
+      }
     }
 
     if (devLog) {
@@ -1391,11 +1433,12 @@ static void *serverThread(void *arg) {
 
     gcfree(pr->request);
     gcfree(pr->response.headers_buf);
-    gcfree(pr->response.body);
+    free(pr->response.body);
 
     pr->request = NULL;
     pr->response.headers_buf = NULL;
     pr->response.body = NULL;
+    pr->response.body_cap = 0;
 
     pr->in_use = false;
     pr->response_ready = false;
@@ -1786,6 +1829,7 @@ static bool buildDispatch(const char *path, BuildResponse *out) {
            httpStatusText(200));
   pr.response.body[0] = '\0';
   pr.response.body_len = 0;
+  pr.response.body_cap = MAX_RESPONSE_SIZE;
   snprintf(pr.response.headers_buf, MAX_RESPONSE_SIZE,
            "Content-Type: text/html; charset=utf-8\r\n");
   pr.response.headers_len = (int)strlen(pr.response.headers_buf);
@@ -1798,7 +1842,6 @@ static bool buildDispatch(const char *path, BuildResponse *out) {
   out->body = pr.response.body;
   out->body_len = pr.response.body_len;
   if (out->body_len < 0) out->body_len = 0;
-  if (out->body_len >= MAX_RESPONSE_SIZE) out->body_len = MAX_RESPONSE_SIZE - 1;
   out->body[out->body_len] = '\0';
   buildHeaderValue(pr.response.headers_buf, "Location", out->location,
                    sizeof(out->location));
