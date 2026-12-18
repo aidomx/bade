@@ -26,6 +26,8 @@ extern InterpreterResult stdMarkdownInit(Node *node, int id, RuntimeEnv *env,
                                         Error *error);
 extern InterpreterResult stdSqliteInit(Node *node, int id, RuntimeEnv *env,
                                       Error *error);
+extern InterpreterResult stdPaintInit(Node *node, int id, RuntimeEnv *env,
+                                     Error *error);
 
 /* Module registry */
 typedef struct {
@@ -52,6 +54,7 @@ static StdModuleEntry stdlib_modules[] = {{"os", stdOsInit},
                                           {"perf", stdPerfInit},
                                           {"markdown", stdMarkdownInit},
                                           {"sqlite", stdSqliteInit},
+                                          {"paint", stdPaintInit},
                                           {NULL, NULL}};
 
 /* Initialize stdlib — do NOT register modules as globals.
