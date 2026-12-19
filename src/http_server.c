@@ -830,6 +830,7 @@ static const char *httpContentTypeFor(const char *path) {
   if (!strcmp(ext, ".html") || !strcmp(ext, ".htm")) return "text/html; charset=utf-8";
   if (!strcmp(ext, ".css")) return "text/css; charset=utf-8";
   if (!strcmp(ext, ".js") || !strcmp(ext, ".mjs")) return "text/javascript; charset=utf-8";
+  if (!strcmp(ext, ".wasm")) return "application/wasm";
   if (!strcmp(ext, ".json") || !strcmp(ext, ".map")) return "application/json; charset=utf-8";
   if (!strcmp(ext, ".svg")) return "image/svg+xml";
   if (!strcmp(ext, ".webp")) return "image/webp";
