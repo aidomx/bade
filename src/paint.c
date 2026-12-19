@@ -4,7 +4,7 @@
 
 /* ==========================================================================
  * paint — modul raster 2D native. Implementasi gambar ada di library C++
- * `graphic` (graphic/src/graphic.cpp), dibungkus C ABI lewat graphic.h.
+ * `multimedia` (multimedia/src/graphic/graphic.cpp), dibungkus C ABI lewat graphic.h.
  *
  *   import paint from rupa
  *   img = paint.image(320, 240)
