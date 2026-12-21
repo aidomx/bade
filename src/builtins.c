@@ -1,4 +1,11 @@
+#include <signal.h>
 #include <bade.h>
+
+InterpreterResult rupaIoInput(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error);
+/* collections.c — builtin global sort(arr, order?) satu implementasi
+ * dengan collections.sort / method array .sort(). */
+extern InterpreterResult collectionsSort(int argc, RuntimeValue *argv, RuntimeEnv *env,
+                                        Error *error);
 
 /* ==================== type(value) ==================== */
 /* Returns the type name of a value as a string */
@@ -96,14 +103,17 @@ static InterpreterResult builtinToNumber(int argc, RuntimeValue *argv, RuntimeEn
   case VALUE_DECIMAL:
     return resultNormal(argv[0]);
   case VALUE_STRING:
+    /* Sama dengan rupa.io toNumber: seluruh string harus valid. Bilangan bulat
+     * dulu, lalu desimal; selain itu null (bukan 0), supaya bisa dicek isNull. */
     if (argv[0].as.string) {
+      const char *str = argv[0].as.string;
       char *end;
-      double val = strtod(argv[0].as.string, &end);
-      if (end != argv[0].as.string && isfinite(val) && floor(val) == val &&
-          val >= -(double)LLONG_MAX && val <= (double)LLONG_MAX)
-        return resultNormal(valueNumber((long long)val));
+      long long iv = strtoll(str, &end, 10);
+      if (end != str && *end == '\0') return resultNormal(valueNumber(iv));
+      double dv = strtod(str, &end);
+      if (end != str && *end == '\0') return resultNormal(valueDecimal(dv));
     }
-    return resultNormal(valueNumber(0));
+    return resultNormal(valueNull());
   case VALUE_BOOLEAN:
     return resultNormal(valueNumber(argv[0].as.boolean ? 1 : 0));
   default:
@@ -239,6 +249,22 @@ extern void memoryInit(RuntimeEnv *env);
 extern InterpreterResult builtinModhelp(int argc, RuntimeValue *argv, RuntimeEnv *env,
                                         Error *error);
 
+/* ctrl(ch): kode kontrol ASCII untuk satu karakter, contoh ctrl('C') = 3.
+ * Berlaku untuk huruf A-Z/a-z dan simbol @ [ \\ ] ^ _ (rentang 0x40-0x5F).
+ * Input lain mengembalikan null. */
+static InterpreterResult builtinCtrl(int argc, RuntimeValue *argv, RuntimeEnv *env, Error *error) {
+  (void)env;
+  (void)error;
+  if (argc < 1 || argv[0].type != VALUE_STRING || !argv[0].as.string ||
+      argv[0].as.string[0] == '\0' || argv[0].as.string[1] != '\0')
+    return resultNormal(valueNull());
+  unsigned char c = (unsigned char)argv[0].as.string[0];
+  bool letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+  bool symbol = c == '@' || (c >= '[' && c <= '_');
+  if (!letter && !symbol) return resultNormal(valueNull());
+  return resultNormal(valueNumber(c & 0x1f));
+}
+
 void builtinsInit(RuntimeEnv *env) {
   if (!env) return;
 
@@ -246,6 +272,16 @@ void builtinsInit(RuntimeEnv *env) {
   semSet(env, "len", valueNativeFunction("len", builtinLen, 1));
   semSet(env, "isNull", valueNativeFunction("isNull", builtinIsNull, 1));
   semSet(env, "toNumber", valueNativeFunction("toNumber", builtinToNumber, 1));
+  semSet(env, "sort", valueNativeFunction("sort", collectionsSort, 2));
+  /* io sebagai builtin global: tersedia tanpa import (rupa.io tetap ada untuk kode lama). */
+  semSet(env, "input", valueNativeFunction("input", rupaIoInput, 0));
+  semSet(env, "ctrl", valueNativeFunction("ctrl", builtinCtrl, 1));
+  /* Nomor sinyal POSIX sebagai konstanta builtin (bukan handler; nama `signal`
+   * tetap milik rupa.reactive). */
+  semSet(env, "SIGINT", valueNumber(SIGINT));
+  semSet(env, "SIGHUP", valueNumber(SIGHUP));
+  semSet(env, "SIGTERM", valueNumber(SIGTERM));
+  semSet(env, "SIGQUIT", valueNumber(SIGQUIT));
   semSet(env, "toString", valueNativeFunction("toString", builtinToString, 1));
   semSet(env, "random", valueNativeFunction("random", builtinRandom, 0));
   /* modhelp(module?, NO_PRETTY?) — info ekspor modul stdlib sebagai JSON. */

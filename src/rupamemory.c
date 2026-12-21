@@ -61,8 +61,39 @@ bool rupaMemorySizeOf(const char *type, int *outSize) {
     return true;
   }
   return false;
-}/* ==================== view type check handle ==================== */
+}
+/* ==================== view type check handle ==================== */
 
+/* Handle mentah mc/mcc/remc belum punya tipe elemen. Anotasi `T[]`
+ * memasang tipe itu ke registry (sekali), sehingga indeks dan member
+ * struct memakai ukuran elemen T. Handle dupl punya elemen 0 dan tidak
+ * ikut diadopsi — dupl tetap hanya untuk "string"/"ptr". */
+static bool memoryAdoptArrayType(void *ptr, const char *type) {
+  size_t len = strlen(type);
+  if (len < 2 || strcmp(type + len - 2, "[]") != 0) return false;
+
+  char element[256];
+  if (len - 2 >= sizeof(element)) return false;
+  memcpy(element, type, len - 2);
+  element[len - 2] = '\0';
+  if (!element[0]) return false;
+
+  if (gcelem(ptr) == 0) return false;
+  /* Hanya elemen yang didukung indeks handle: number/decimal dan struct
+   * terdaftar (view). Tipe lain ditolak agar tidak lolos cek anotasi
+   * lalu gagal saat x[i] ditulis. */
+  if (strcmp(element, "number") != 0 && strcmp(element, "decimal") != 0 &&
+      !analyzerFindStruct(element))
+    return false;
+  int elemSize = 0;
+  if (!rupaMemorySizeOf(element, &elemSize) || elemSize <= 0) return false;
+  size_t bytes = gcsize(ptr);
+  if (bytes == 0 || bytes % (size_t)elemSize != 0) return false;
+
+  if (!gcregsettype(ptr, element)) return false;
+  gcsetelem(ptr, bytes / (size_t)elemSize);
+  return true;
+}
 
 /* View type check handle VALUE_PTR — SEKARANG berbasis registry v3
  * (design/new_memory.txt C4: "view check jadi lookup; provenance sizeof
@@ -94,12 +125,15 @@ bool memoryHandleTypeCheck(RuntimeValue value, const char *type, Error *error) {
     return false;
   }
 
+  /* Handle tanpa tipe dari mc/mcc/remc: `T[]` memberi tipe elemen. */
+  if (memoryAdoptArrayType(value.as.ptr, type)) return true;
+
   /* Handle tanpa tipe (dupl): design str_memory.txt — slot string
    * transparan; masuk variable "string"/"ptr" OK, selain itu tolak. */
   if (!strcmp(type, "string") || !strcmp(type, "ptr")) return true;
   if (error)
     addRuntimeError(error, ERR_TYPE_MISMATCH, type,
-                    "untyped string handle (dupl) — use new T() for typed buffers");
+                    "untyped handle (dupl or raw mc/mcc) — use new T() or a byte count multiple of sizeof(T)");
   return false;
 }
 

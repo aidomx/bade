@@ -14,6 +14,7 @@ extern InterpreterResult stdNetInit(Node *node, int id, RuntimeEnv *env, Error *
 extern InterpreterResult stdRegexInit(Node *node, int id, RuntimeEnv *env, Error *error);
 extern InterpreterResult stdFsbaseInit(Node *node, int id, RuntimeEnv *env, Error *error);
 extern InterpreterResult stdSpecInit(Node *node, int id, RuntimeEnv *env, Error *error);
+extern InterpreterResult stdKeyboardInit(Node *node, int id, RuntimeEnv *env, Error *error);
 extern InterpreterResult stdCollectionsInit(Node *node, int id, RuntimeEnv *env,
                                            Error *error);
 extern InterpreterResult stdRpxInit(Node *node, int id, RuntimeEnv *env,
@@ -48,6 +49,7 @@ static StdModuleEntry stdlib_modules[] = {{"os", stdOsInit},
                                           {"regex", stdRegexInit},
                                           {"fsbase", stdFsbaseInit},
                                           {"spec", stdSpecInit},
+                                          {"keyboard", stdKeyboardInit},
                                           {"collections", stdCollectionsInit},
                                           {"rpx", stdRpxInit},
                                           {"process", stdProcessInit},

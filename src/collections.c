@@ -217,7 +217,7 @@ static InterpreterResult collUnique(int argc, RuntimeValue *argv, RuntimeEnv *en
   return resultNormal(valueArray(out, count));
 }
 
-/* ==================== sort(arr) ==================== */
+/* ==================== sort(arr, order?) ==================== */
 
 static int collCompare(RuntimeValue a, RuntimeValue b) {
   if (a.type == VALUE_NUMBER && b.type == VALUE_NUMBER)
@@ -235,21 +235,39 @@ static int collCompare(RuntimeValue a, RuntimeValue b) {
   return 0;
 }
 
-static InterpreterResult collSort(int argc, RuntimeValue *argv, RuntimeEnv *env,
+/* order: "asc" (default bila argumen tidak ada/null) atau "desc". */
+static bool collSortDescending(int argc, RuntimeValue *argv, bool *desc) {
+  *desc = false;
+  if (argc < 2 || argv[1].type == VALUE_NULL) return true;
+  if (argv[1].type != VALUE_STRING || !argv[1].as.string) return false;
+  if (!strcmp(argv[1].as.string, "asc")) return true;
+  if (!strcmp(argv[1].as.string, "desc")) {
+    *desc = true;
+    return true;
+  }
+  return false;
+}
+
+/* Dipakai collections.sort dan builtin global sort(arr, order?). */
+InterpreterResult collectionsSort(int argc, RuntimeValue *argv, RuntimeEnv *env,
                                   Error *error) {
   (void)env;
   if (argc < 1 || argv[0].type != VALUE_ARRAY)
-    return collError(error, "collections.sort() expects an array");
+    return collError(error, "sort() expects an array");
+  bool desc = false;
+  if (!collSortDescending(argc, argv, &desc))
+    return collError(error, "sort() order must be \"asc\" or \"desc\"");
 
   RuntimeValue array = argv[0];
   int n = array.as.array.length;
   RuntimeValue *out = collAlloc(n);
-  if (!out) return collError(error, "collections.sort() out of memory");
+  if (!out) return collError(error, "sort() out of memory");
   for (int i = 0; i < n; i++) out[i] = array.as.array.items[i];
 
   for (int i = 0; i < n; i++) {
     for (int j = 0; j < n - 1 - i; j++) {
-      if (collCompare(out[j], out[j + 1]) > 0) {
+      int cmp = collCompare(out[j], out[j + 1]);
+      if ((!desc && cmp > 0) || (desc && cmp < 0)) {
         RuntimeValue tmp = out[j];
         out[j] = out[j + 1];
         out[j + 1] = tmp;
@@ -314,7 +332,7 @@ InterpreterResult stdCollectionsInit(Node *node, int id, RuntimeEnv *env,
   addEntry(&entries, "every", collEvery, 2);
   addEntry(&entries, "sum", collSum, 1);
   addEntry(&entries, "unique", collUnique, 1);
-  addEntry(&entries, "sort", collSort, 1);
+  addEntry(&entries, "sort", collectionsSort, 2);
   addEntry(&entries, "chunk", collChunk, 2);
 
   return resultNormal(valueObject(entries));

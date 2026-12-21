@@ -35,7 +35,7 @@ static bool isSpecChar(char c) {
   switch (c) {
   case 's': case 'd': case 'i': case 'u': case 'x': case 'X': case 'o':
   case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'c':
-  case '%':
+  case 'p': case '%':
     return true;
   default:
     return false;
@@ -78,9 +78,36 @@ static int formatOneSpec(char **out, size_t *len, size_t *cap, const char *fmt,
 
   /* %s — semua tipe di-render sejajar pola 2 (meta "__*" disembunyikan,
    * print(spec) ditolak). String dicetak mentah: format dan interpolasi
-   * adalah pola terpisah (design/next_print.txt). */
+   * adalah pola terpisah (design/next_print.txt). Handle string juga
+   * dibaca isinya (sejajar %s C pada char*): `new String()` lewat slot,
+   * `dupl`/handle tanpa tipe sebagai NUL-terminated string GC. */
   if (spec == 's') {
     if (valueSpecRejected(arg, error)) return consumed;
+    if (arg.type == VALUE_PTR && arg.as.ptr && gcfind(arg.as.ptr) >= 0) {
+      RuntimeValue slot = valueNull();
+      if (memoryStringSlotRead(arg.as.ptr, &slot, error)) {
+        valuePrintTo(out, len, cap, slot);
+        *argUsed = true;
+        return consumed;
+      }
+      if (!gcregtype(arg.as.ptr)) {
+        size_t limit = gcsize(arg.as.ptr);
+        const char *s = (const char *)arg.as.ptr;
+        size_t n = 0;
+        while (n < limit && s[n]) n++;
+        if (limit > 0 && n < limit) {
+          char *tmp = malloc(n + 1);
+          if (tmp) {
+            memcpy(tmp, s, n);
+            tmp[n] = '\0';
+            printBufAppend(out, len, cap, tmp);
+            free(tmp);
+            *argUsed = true;
+            return consumed;
+          }
+        }
+      }
+    }
     valuePrintTo(out, len, cap, arg);
     *argUsed = true;
     return consumed;
@@ -105,11 +132,12 @@ static int formatOneSpec(char **out, size_t *len, size_t *cap, const char *fmt,
   conv[k++] = spec;
   conv[k] = '\0';
 
-  enum { K_CHR, K_DBL, K_INT, K_UINT } kind;
+  enum { K_CHR, K_DBL, K_INT, K_UINT, K_PTR } kind;
   char ch = 0;
   double d = 0;
   long long ll = 0;
   unsigned long long ull = 0;
+  void *ptr = NULL;
 
   switch (spec) {
   case 'c':
@@ -136,6 +164,10 @@ static int formatOneSpec(char **out, size_t *len, size_t *cap, const char *fmt,
     kind = K_UINT;
     ull = arg.type == VALUE_NUMBER ? (unsigned long long)arg.as.number : 0;
     break;
+  case 'p':
+    kind = K_PTR;
+    ptr = arg.type == VALUE_PTR ? arg.as.ptr : NULL;
+    break;
   }
 
   char stackbuf[256];
@@ -144,6 +176,7 @@ static int formatOneSpec(char **out, size_t *len, size_t *cap, const char *fmt,
   case K_CHR: n = snprintf(stackbuf, sizeof(stackbuf), conv, ch); break;
   case K_DBL: n = snprintf(stackbuf, sizeof(stackbuf), conv, d); break;
   case K_INT: n = snprintf(stackbuf, sizeof(stackbuf), conv, ll); break;
+  case K_PTR: n = snprintf(stackbuf, sizeof(stackbuf), conv, ptr); break;
   default: n = snprintf(stackbuf, sizeof(stackbuf), conv, ull); break;
   }
   if (n < 0) return 0;
@@ -157,6 +190,7 @@ static int formatOneSpec(char **out, size_t *len, size_t *cap, const char *fmt,
     case K_CHR: snprintf(big, (size_t)n + 1, conv, ch); break;
     case K_DBL: snprintf(big, (size_t)n + 1, conv, d); break;
     case K_INT: snprintf(big, (size_t)n + 1, conv, ll); break;
+    case K_PTR: snprintf(big, (size_t)n + 1, conv, ptr); break;
     default: snprintf(big, (size_t)n + 1, conv, ull); break;
     }
     printBufAppend(out, len, cap, big);
