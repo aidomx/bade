@@ -1,5 +1,6 @@
 #include <bade.h>
 
+#include <dirent.h>
 #include <errno.h>
 #include <netinet/tcp.h>
 #include <strings.h>
@@ -1169,6 +1170,9 @@ static bool httpTryRuntimeScript(const char *path, const HttpRequest *req,
 }
 
 /* ==================== Process a pending request (called from main thread) ==================== */
+static unsigned long long httpDevStamp(const char *root);
+static void httpDevInjectReload(HttpResponse *res);
+
 static void processRequest(PendingRequest *pr) {
   ServerEntry *server = &serverTable[pr->server_id];
 
@@ -1199,6 +1203,15 @@ static void processRequest(PendingRequest *pr) {
      * Halaman di-parse ulang tiap request (hot reload), termasuk modul
      * lokal karena module cache di-reset. */
     if (server->default_dev) {
+      /* Endpoint stamp untuk auto reload browser (dev only). */
+      if (!strcmp(req.method, "GET") && routePathEquals(route_path, "/__rupa/dev")) {
+        char stampBuf[64];
+        int n = snprintf(stampBuf, sizeof(stampBuf), "%llu",
+                         httpDevStamp(server->default_root));
+        httpRespondStatus(res, 200, "application/json; charset=utf-8");
+        if (n > 0) (void)httpBodyAssign(res, stampBuf, (size_t)n);
+        return;
+      }
       pageDevPrepare(server->default_root);
       bool ok = false;
       if (routePathEquals(route_path, "/") && server->default_entry[0])
@@ -1211,6 +1224,7 @@ static void processRequest(PendingRequest *pr) {
         ; /* file statis akar project — sudah mengisi respons */
       else
         httpApplyNotFound(res, req_val, res_val);
+      httpDevInjectReload(res);
       return;
     }
 
@@ -2107,6 +2121,157 @@ static InterpreterResult appListen(int argc, RuntimeValue *argv, RuntimeEnv *env
 
 /* ==================== server default (tanpa serve.rp) ==================== */
 
+/* Auto reload browser untuk `rupa go dev` (server default). Halaman di-parse
+ * ulang tiap request, tapi browser tidak tahu kapan harus refresh. Solusi:
+ * sisipkan script kecil yang mem-polling `/__rupa/dev` (stamp dari mtime
+ * file sumber). Stamp berubah = reload halaman. Nonaktif saat hot.reload
+ * false atau `rupa go build` (build statis tidak menyertakan script). */
+static bool devReloadEnabled = false;
+
+/* Ekstensi file yang ikut menentukan stamp. */
+static bool httpDevWatchable(const char *name) {
+  static const char *exts[] = {".rp", ".rpx", ".css", ".js", ".mjs", ".html", ".htm"};
+  const char *ext = strrchr(name, '.');
+  if (!ext) return false;
+  for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) {
+    if (!strcasecmp(ext, exts[i])) return true;
+  }
+  return false;
+}
+
+static unsigned long long httpDevHashStr(unsigned long long h, const char *s) {
+  while (*s) {
+    h ^= (unsigned char)*s++;
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+/* Gabungkan (path, mtime, size) satu file ke *acc. XOR membuat hasil tidak
+ * bergantung urutan readdir. */
+static void httpDevStampFile(const char *full, const struct stat *st,
+                             unsigned long long *acc) {
+  unsigned long long h = 1469598103934665603ULL;
+  h = httpDevHashStr(h, full);
+  char meta[64];
+  snprintf(meta, sizeof(meta), "|%llu|%llu",
+           (unsigned long long)(long long)st->st_mtime,
+           (unsigned long long)(long long)st->st_size);
+  h = httpDevHashStr(h, meta);
+  *acc ^= h;
+}
+
+/* Jalan rekursif root project (depth maks 12). Folder hidden dan hasil build
+ * (`dist`, `build`, `node_modules`, `vendor`, `target`) dilewati. */
+static void httpDevStampDir(const char *dir, unsigned long long *acc, int depth) {
+  if (depth > 12) return;
+  DIR *d = opendir(dir);
+  if (!d) return;
+  struct dirent *ent;
+  while ((ent = readdir(d)) != NULL) {
+    const char *name = ent->d_name;
+    if (name[0] == '.') continue;
+    char full[PATH_MAX];
+    int n = snprintf(full, sizeof(full), "%s/%s", dir, name);
+    if (n < 0 || n >= (int)sizeof(full)) continue;
+    struct stat st;
+    if (stat(full, &st) != 0) continue;
+    if (S_ISDIR(st.st_mode)) {
+      if (!strcmp(name, "dist") || !strcmp(name, "build") ||
+          !strcmp(name, "node_modules") || !strcmp(name, "vendor") ||
+          !strcmp(name, "target"))
+        continue;
+      httpDevStampDir(full, acc, depth + 1);
+    } else if (S_ISREG(st.st_mode) && httpDevWatchable(name)) {
+      httpDevStampFile(full, &st, acc);
+    }
+  }
+  closedir(d);
+}
+
+static unsigned long long httpDevStamp(const char *root) {
+  unsigned long long acc = 0;
+  httpDevStampDir((root && *root) ? root : ".", &acc, 0);
+  return acc;
+}
+
+/* Root wasm (`dist/`) sudah punya watcher sendiri (rebuild + reload lewat
+ * manifest.json), jadi stamp watcher tidak dipasang di sana. */
+static bool httpDevHasWasmManifest(const char *root) {
+  char path[PATH_MAX];
+  int n = snprintf(path, sizeof(path), "%s/manifest.json",
+                   (root && *root) ? root : ".");
+  return n > 0 && n < (int)sizeof(path) && access(path, F_OK) == 0;
+}
+
+/* Watcher dev default: bandingkan stamp tiap 400 ms dan cetak satu baris saat
+ * file sumber berubah. Halaman sendiri di-parse ulang tiap request; browser
+ * reload lewat script `/__rupa/dev`. */
+typedef struct {
+  char root[PATH_MAX];
+} HttpDevWatchArgs;
+
+static void *httpDevWatchThread(void *arg) {
+  HttpDevWatchArgs *a = (HttpDevWatchArgs *)arg;
+  unsigned long long last = httpDevStamp(a->root);
+  for (;;) {
+    usleep(400000);
+    unsigned long long now = httpDevStamp(a->root);
+    if (now == last) continue;
+    last = now;
+    printf("watch: perubahan file terdeteksi — halaman di-parse ulang, "
+           "browser reload otomatis\n");
+    fflush(stdout);
+  }
+  free(a);
+  return NULL;
+}
+
+/* Pencarian case-insensitive tanpa strcasestr (bawaan GNU saja). */
+static const char *httpDevFindCI(const char *hay, const char *needle) {
+  size_t nlen = strlen(needle);
+  if (!nlen) return hay;
+  for (const char *p = hay; *p; p++) {
+    if (!strncasecmp(p, needle, nlen)) return p;
+  }
+  return NULL;
+}
+
+/* Sisipkan script polling sebelum `</body>` (atau di akhir dokumen). */
+static void httpDevInjectReload(HttpResponse *res) {
+  if (!devReloadEnabled || !res || res->status != 200) return;
+  if (!res->body || res->body_len <= 0 || !res->headers_buf) return;
+  if (!httpDevFindCI(res->headers_buf, "Content-Type: text/html")) return;
+  /* Halaman wasm memakai reload sendiri lewat manifest.json. */
+  if (strstr(res->body, "rupa-host.js")) return;
+  if (strstr(res->body, "__rupa/dev")) return;
+
+  static const char *script =
+      "<script>(function(){var s=null;function p(){fetch(\"/__rupa/dev\","
+      "{cache:\"no-store\"}).then(function(r){return r.text()})"
+      ".then(function(t){t=t.trim();if(!s){s=t;return}"
+      "if(t!==s)location.reload()}).catch(function(){})}"
+      "setInterval(p,1000)})()</script>\n";
+  size_t slen = strlen(script);
+  const char *at = httpDevFindCI(res->body, "</body>");
+  size_t pos = at ? (size_t)(at - res->body) : (size_t)res->body_len;
+  if (!httpBodyReserve(res, (size_t)res->body_len + slen + 1)) return;
+  memmove(res->body + pos + slen, res->body + pos,
+          (size_t)res->body_len - pos + 1);
+  memcpy(res->body + pos, script, slen);
+  res->body_len += (int)slen;
+
+  /* Halaman dev tidak boleh di-cache supaya reload langsung terlihat. */
+  if (!httpDevFindCI(res->headers_buf, "Cache-Control:")) {
+    int room = MAX_RESPONSE_SIZE - res->headers_len;
+    if (room > 0) {
+      int w = snprintf(res->headers_buf + res->headers_len, (size_t)room,
+                       "Cache-Control: no-store\r\n");
+      if (w > 0 && w < room) res->headers_len += w;
+    }
+  }
+}
+
 /* Siapkan app server default: `/` → entry app/main.rp atau main.rp, path
  * lain → app/<path>.rp, lalu fallback file statis di akar project. Dipakai
  * bersama oleh `rupa go dev` (listen + hot reload) dan `rupa go build`
@@ -2154,11 +2319,29 @@ int httpRunDefaultDev(const char *entry, const char *root, int port, bool hotRel
     return 1;
   }
 
+  devReloadEnabled = hotReload;
+
   printf("serve: http://127.0.0.1:%d (dev server default — %s)\n", port,
          (entry && *entry) ? entry : "static files");
   printf("serve: hot reload %s — halaman di-parse ulang tiap request, "
          "Ctrl+C untuk berhenti\n",
          hotReload ? "aktif" : "nonaktif");
+
+  /* Watcher file: log perubahan + penanda reload di terminal. */
+  if (hotReload && !httpDevHasWasmManifest(root)) {
+    HttpDevWatchArgs *args = malloc(sizeof(*args));
+    pthread_t thread;
+    if (args) {
+      snprintf(args->root, sizeof(args->root), "%s", (root && *root) ? root : ".");
+      if (pthread_create(&thread, NULL, httpDevWatchThread, args) == 0) {
+        pthread_detach(thread);
+        printf("watch: aktif — memantau .rp/.rpx/.css/.js/.html tiap 400 ms, "
+               "browser reload otomatis\n");
+      } else {
+        free(args);
+      }
+    }
+  }
   fflush(stdout);
 
   RuntimeValue portArg = valueNumber(port);

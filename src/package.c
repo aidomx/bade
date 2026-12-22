@@ -79,12 +79,17 @@ int pkgListArchive(const char *archivePath, const char *label) {
     return 0;
   }
 
-  char *extractDir = gccalloc(MAX_EXTRACT_LENGTH, sizeof(char));
-  snprintf(extractDir, MAX_EXTRACT_LENGTH, "/tmp/rupa-pkg-%d", getpid());
+  char modulesDir[MAX_PATH_LENGTH];
+  if (!getModulesDir(modulesDir, sizeof(modulesDir))) {
+    fprintf(stderr, "Error: HOME/USERPROFILE is not set.\n");
+    return 1;
+  }
+  char *extractDir = gccalloc(MAX_EXTRACT_LENGTH + 32, sizeof(char));
+  snprintf(extractDir, MAX_EXTRACT_LENGTH + 32, "%s/.pkg-%d", modulesDir, getpid());
 
   char *cmd = gccalloc(MAX_CMD_LENGTH, sizeof(char));
-  snprintf(cmd, MAX_CMD_LENGTH, "mkdir -p \"%s\" && tar xzf \"%s\" -C \"%s\" 2>/dev/null",
-           extractDir, archivePath, extractDir);
+  snprintf(cmd, MAX_CMD_LENGTH, "mkdir -p \"%s\" && tar %s \"%s\" -C \"%s\" 2>/dev/null",
+           extractDir, stdlibArchiveReadFlags(archivePath), archivePath, extractDir);
   rupaRunShell(cmd);
 
   printf("%s:\n", label);

@@ -86,12 +86,17 @@ int listArchive(const char *archivePath, const char *label) {
     return 0;
   }
 
-  char extractDir[BADE_MAX_EXTRACT_LENGTH];
+  char modulesDir[BADE_MAX_PATH_LENGTH];
+  char extractDir[BADE_MAX_EXTRACT_LENGTH + 64];
   char cmd[BADE_MAX_CMD_LENGTH];
-  snprintf(extractDir, sizeof(extractDir), "/tmp/bade-list-%ld", (long)getpid());
+  if (!getModulesDir(modulesDir, sizeof(modulesDir))) {
+    fprintf(stderr, "Error: HOME/USERPROFILE is not set.\n");
+    return 1;
+  }
+  snprintf(extractDir, sizeof(extractDir), "%s/.list-%ld", modulesDir, (long)getpid());
 
   /* Flag tar sesuai kompresi arsip (xzf gzip, xJf xz, xjf bzip2, xf tar
-     murni) — ekstensi kini fleksibel (modules/rupa_modules.tar bisa murni
+     murni) — ekstensi kini fleksibel (~/.rupa/rupa_modules.tar bisa murni
      tar tanpa gzip). */
   const char *flags = "xf";
   size_t alen = strlen(archivePath);

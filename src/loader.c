@@ -19,20 +19,19 @@ typedef struct {
 static StdlibModuleEntry stdlibCache[MAX_STDLIB_MODULES];
 static int stdlibCacheCount = 0;
 
-/* Extracted stdlib directory paths */
-static char extractedSystemDir[1024] = {0};
-static char extractedGlobalDir[1024] = {0};
-static char extractedLocalDir[1024] = {0};
+/* Extracted stdlib directory (cache sementara di dalam ~/.rupa). */
+static char extractedModulesDir[1024] = {0};
 
 /*
- * The embedded system archive is produced by satria (Buildfile.ws:
+ * The embedded module archive is produced by satria (WsBuildfile:
  * bade.embedded.modules). Satria generates embedded.h — struct Embedded +
  * getEmbed(key) — as the single API for every asset type: no linker
  * tricks, no per-entry macro plumbing, and the size comes from the data
  * itself (design/embedded.md). Rupa's loader consumes the `modules` entry
- * (key default = entry name). Without satria (plain make/CMake) the
- * header is absent and the loader simply skips the embedded archive — the
- * on-disk local/global archives (./modules, ~/.rupa) keep working.
+ * (key default = entry name). The embedded archive is a bootstrap fallback:
+ * when ~/.rupa/rupa_modules<ext> does not exist yet, bade writes it there.
+ * Without satria (plain make/CMake) the header is absent and the loader
+ * skips the embedded archive; the on-disk archive keeps working.
  */
 #if __has_include(<embedded.h>)
 #include <embedded.h>
@@ -54,18 +53,46 @@ static const Embedded *modulesEntry(void) {
 #endif
 }
 
-/**
- * Get the extraction path for the embedded system archive.
- */
-static char *getSystemExtractDir(void) {
-  static char dir[1024];
-  /* Configured by the build (Buildfile.ws: bademod.extract), e.g. /tmp/rupa-system */
-  const Embedded *e = modulesEntry();
-  const char *custom = e ? e->extract : "";
-  const char *env = getenv("RUPA_EXTRACT_DIR");
-  snprintf(dir, sizeof(dir), "%s", (env && *env) ? env : ((custom && *custom) ? custom : ""));
-  if (dir[0] == '\0') snprintf(dir, sizeof(dir), "/tmp/rupa-system");
-  return dir;
+/* Satu lokasi modul: $HOME/.rupa (Windows: %USERPROFILE%/.rupa). */
+bool getModulesDir(char *out, size_t n) {
+  if (!out || n == 0) return false;
+#ifdef _WIN32
+  const char *home = getenv("USERPROFILE");
+  if (!home || !*home) home = getenv("HOME");
+#else
+  const char *home = getenv("HOME");
+  if (!home || !*home) home = getenv("USERPROFILE");
+#endif
+  if (!home || !*home) return false;
+  if (!rupaCopyStr(out, n, home)) return false;
+  for (char *p = out; *p; p++)
+    if (*p == '\\') *p = '/';
+  size_t len = strlen(out);
+  while (len > 1 && out[len - 1] == '/') out[--len] = '\0';
+  if (len + 7 >= n) return false; /* "/.rupa" + NUL */
+  memcpy(out + len, "/.rupa", 7);
+  return true;
+}
+
+/* Flag tar untuk membaca/menulis arsip sesuai ekstensi. */
+const char *stdlibArchiveReadFlags(const char *path) {
+  size_t l = strlen(path);
+  const char *p3 = l >= 3 ? path + l - 3 : "";
+  const char *p4 = l >= 4 ? path + l - 4 : "";
+  if (strcmp(p3, ".gz") == 0 || strcmp(p4, ".tgz") == 0) return "xzf";
+  if (strcmp(p3, ".xz") == 0 || strcmp(p4, ".txz") == 0) return "xJf";
+  if (strcmp(p4, ".bz2") == 0) return "xjf";
+  return "xf";
+}
+
+const char *stdlibArchiveWriteFlags(const char *path) {
+  size_t l = strlen(path);
+  const char *p3 = l >= 3 ? path + l - 3 : "";
+  const char *p4 = l >= 4 ? path + l - 4 : "";
+  if (strcmp(p3, ".gz") == 0 || strcmp(p4, ".tgz") == 0) return "czf";
+  if (strcmp(p3, ".xz") == 0 || strcmp(p4, ".txz") == 0) return "cJf";
+  if (strcmp(p4, ".bz2") == 0) return "cjf";
+  return "cf";
 }
 
 /*
@@ -73,8 +100,8 @@ static char *getSystemExtractDir(void) {
  * (bade/manager/install.c ARCHIVE_EXTS) supaya `bade list` dan resolusi
  * `import ... from rupa` tidak pernah memberi jawaban berbeda.
  *
- * Build workspace menghasilkan arsip TAR polos (Buildfile:
- * mod.archive.with = tar -> modules/rupa_modules.tar); hardcode `.tar.gz`
+ * Build workspace menghasilkan arsip TAR polos (WsBuildfile:
+ * mod.archive.with = tar -> ~/.rupa/rupa_modules.tar); hardcode `.tar.gz`
  * yang dulu ada di sini membuat arsip proyek tak pernah cocok, ekstraksi
  * batal, cache stdlib kosong, dan import gagal dengan
  * "Stdlib package or namespace 'math' not found in 'rupa'".
@@ -87,7 +114,7 @@ static const char *const ARCHIVE_EXTS[] = {
 static char *findArchiveByExt(const char *base) {
   struct stat st;
   for (int i = 0; ARCHIVE_EXTS[i]; i++) {
-    char cand[1024];
+    char cand[1216];
     snprintf(cand, sizeof(cand), "%s%s", base, ARCHIVE_EXTS[i]);
     if (stat(cand, &st) != 0) continue;
     char *found = malloc(strlen(cand) + 1);
@@ -99,40 +126,15 @@ static char *findArchiveByExt(const char *base) {
 }
 
 /**
- * Get the path to ~/.rupa/rupa_modules<ext> (global archive)
+ * Get the path to ~/.rupa/rupa_modules<ext> (single module archive).
  * Caller must free() the returned string. NULL bila arsip tidak ada.
  */
 char *getGlobalArchive(void) {
-  const char *home = getenv("HOME");
-  if (!home || !*home) return NULL;
-
-  char base[1024];
-  snprintf(base, sizeof(base), "%s/.rupa/rupa_modules", home);
+  char dir[1024];
+  if (!getModulesDir(dir, sizeof(dir))) return NULL;
+  char base[1200];
+  snprintf(base, sizeof(base), "%s/rupa_modules", dir);
   return findArchiveByExt(base);
-}
-
-/**
- * Get the path to ./modules/rupa_modules<ext> (local archive)
- * Caller must free() the returned string. NULL bila arsip tidak ada.
- */
-static char *getLocalArchive(void) { return findArchiveByExt("modules/rupa_modules"); }
-
-/**
- * Get the temp extraction directory for global archive.
- */
-static char *getGlobalExtractDir(void) {
-  static char dir[1024];
-  snprintf(dir, sizeof(dir), "/tmp/rupa-global");
-  return dir;
-}
-
-/**
- * Get the temp extraction directory for local archive.
- */
-static char *getLocalExtractDir(void) {
-  static char dir[1024];
-  snprintf(dir, sizeof(dir), "/tmp/rupa-local");
-  return dir;
 }
 
 /**
@@ -152,7 +154,7 @@ static void removeDir(const char *dirpath) {
 
   struct dirent *entry;
   while ((entry = readdir(dir)) != NULL) {
-    if (entry->d_name[0] == '.') continue;
+    if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
 
     char filepath[1024];
     snprintf(filepath, sizeof(filepath), "%s/%s", dirpath, entry->d_name);
@@ -259,13 +261,9 @@ static int extractArchive(const char *archivePath, const char *extractDir) {
   /* Create extraction directory */
   mkdirp(extractDir, 0755);
 
-  /* Extract; plain tar when there is no .gz suffix, tar.gz otherwise */
-  size_t alen = strlen(archivePath);
-  bool gz = alen > 3 && strcmp(archivePath + alen - 3, ".gz") == 0;
   char cmd[2048];
-  snprintf(cmd, sizeof(cmd),
-           gz ? "tar xzf \"%s\" -C \"%s\" 2>/dev/null" : "tar xf \"%s\" -C \"%s\" 2>/dev/null",
-           archivePath, extractDir);
+  snprintf(cmd, sizeof(cmd), "tar %s \"%s\" -C \"%s\" 2>/dev/null",
+           stdlibArchiveReadFlags(archivePath), archivePath, extractDir);
   return system(cmd);
 }
 
@@ -363,92 +361,49 @@ static void scanDir(const char *dirpath, int priority) {
 }
 
 /**
- * Initialize module loader.
- * Called once at startup.
+ * Muat cache modul dari satu lokasi: ~/.rupa.
  *
- * Priority (highest first):
- * 1. Project archive: ./modules/rupa_modules<ext> -> /tmp/rupa-local/
- * 2. User archive: ~/.rupa/rupa_modules<ext> -> /tmp/rupa-global/
- * 3. Embedded system archive -> /tmp/rupa-system/extracted/
- *
- * stdlib is only a development fixture and is never scanned at runtime.
+ * Arsip ~/.rupa/rupa_modules<ext> adalah sumber utama. Bila arsip belum
+ * ada, arsip embedded dari satria ditulis ke lokasi yang sama sebagai
+ * bootstrap. Semua arsip diekstrak ke ~/.rupa/extracted (tidak memakai
+ * /tmp); stdlib development fixture tidak pernah di-scan saat runtime.
  */
-void stdlibLoaderInit(void) {
+static void stdlibLoaderLoad(void) {
   stdlibCacheCount = 0;
 
-  /* The embedded archive is the system module baseline. */
-  {
-    char *systemDir = getSystemExtractDir();
-    if (extractEmbeddedArchive(systemDir) == 0) {
-      rupaCopyStr(extractedSystemDir, sizeof(extractedSystemDir), systemDir);
-      char extracted[1024];
-      rupaCat3(extracted, sizeof(extracted), systemDir, "/extracted", "");
+  char modulesDir[1024];
+  if (!getModulesDir(modulesDir, sizeof(modulesDir))) return;
+
+  char extracted[1200];
+  if (!rupaCat3(extracted, sizeof(extracted), modulesDir, "/extracted", "")) return;
+
+  char *archive = getGlobalArchive();
+  if (archive) {
+    if (extractArchive(archive, extracted) == 0) {
+      rupaCopyStr(extractedModulesDir, sizeof(extractedModulesDir), extracted);
       scanDir(extracted, 1);
     }
+    free(archive);
+    return;
   }
 
-  /* Extract global archive */
-  char *globalArchive = getGlobalArchive();
-  if (globalArchive) {
-    char *globalDir = getGlobalExtractDir();
-    if (extractArchive(globalArchive, globalDir) == 0) {
-      rupaCopyStr(extractedGlobalDir, sizeof(extractedGlobalDir), globalDir);
-      scanDir(globalDir, 10);
-    }
-    free(globalArchive);
-  }
-
-  /* Extract local archive (overrides global) */
-  char *localArchive = getLocalArchive();
-  if (localArchive) {
-    char *localDir = getLocalExtractDir();
-    if (extractArchive(localArchive, localDir) == 0) {
-      rupaCopyStr(extractedLocalDir, sizeof(extractedLocalDir), localDir);
-      scanDir(localDir, 20);
-    }
-    free(localArchive);
+  /* Tidak ada arsip di disk: ekstrak arsip embedded ke ~/.rupa. */
+  if (extractEmbeddedArchive(modulesDir) == 0) {
+    rupaCopyStr(extractedModulesDir, sizeof(extractedModulesDir), extracted);
+    scanDir(extracted, 1);
   }
 }
 
 /**
+ * Initialize module loader.
+ * Called once at startup.
+ */
+void stdlibLoaderInit(void) { stdlibLoaderLoad(); }
+
+/**
  * Refresh stdlib cache after adding/removing packages.
  */
-void stdlibLoaderRefresh(void) {
-  stdlibCacheCount = 0;
-
-  /* Re-extract the embedded system archive. */
-  {
-    char *systemDir = getSystemExtractDir();
-    if (extractEmbeddedArchive(systemDir) == 0) {
-      rupaCopyStr(extractedSystemDir, sizeof(extractedSystemDir), systemDir);
-      char extracted[1024];
-      rupaCat3(extracted, sizeof(extracted), systemDir, "/extracted", "");
-      scanDir(extracted, 1);
-    }
-  }
-
-  /* Re-extract global archive */
-  char *globalArchive = getGlobalArchive();
-  if (globalArchive) {
-    char *globalDir = getGlobalExtractDir();
-    if (extractArchive(globalArchive, globalDir) == 0) {
-      rupaCopyStr(extractedGlobalDir, sizeof(extractedGlobalDir), globalDir);
-      scanDir(globalDir, 10);
-    }
-    free(globalArchive);
-  }
-
-  /* Re-extract local archive */
-  char *localArchive = getLocalArchive();
-  if (localArchive) {
-    char *localDir = getLocalExtractDir();
-    if (extractArchive(localArchive, localDir) == 0) {
-      rupaCopyStr(extractedLocalDir, sizeof(extractedLocalDir), localDir);
-      scanDir(localDir, 20);
-    }
-    free(localArchive);
-  }
-}
+void stdlibLoaderRefresh(void) { stdlibLoaderLoad(); }
 
 /**
  * Find a stdlib module by name.
@@ -520,19 +475,11 @@ RuntimeValue stdlibLoadModule(const char *name, Error *error) {
 }
 
 /**
- * Cleanup extracted stdlib directories.
+ * Cleanup extracted stdlib directory (cache di dalam ~/.rupa).
  */
 void stdlibLoaderCleanup(void) {
-  if (extractedSystemDir[0] != '\0' && fileExists(extractedSystemDir)) {
-    removeDir(extractedSystemDir);
-    extractedSystemDir[0] = '\0';
-  }
-  if (extractedGlobalDir[0] != '\0' && fileExists(extractedGlobalDir)) {
-    removeDir(extractedGlobalDir);
-    extractedGlobalDir[0] = '\0';
-  }
-  if (extractedLocalDir[0] != '\0' && fileExists(extractedLocalDir)) {
-    removeDir(extractedLocalDir);
-    extractedLocalDir[0] = '\0';
+  if (extractedModulesDir[0] != '\0' && fileExists(extractedModulesDir)) {
+    removeDir(extractedModulesDir);
+    extractedModulesDir[0] = '\0';
   }
 }

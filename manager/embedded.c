@@ -6,7 +6,7 @@
  * bade.embedded.*). Satu API baru satria — getEmbed(key), tanpa makro
  * per-enumerasi dan tanpa selisih pointer (design/embedded.md). Dilewati
  * bila header codegen tidak ada, mis. build make/CMake tanpa satria —
- * arsip di disk (./modules, ~/.rupa) tetap dipakai loader.
+ * arsip di disk (~/.rupa) tetap dipakai loader.
  */
 #if defined(__has_include)
 #  if __has_include(<embedded.h>)
