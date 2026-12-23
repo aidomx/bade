@@ -1,4 +1,5 @@
 #include <bade.h>
+#include "jsmin.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -1118,21 +1119,27 @@ static void httpApplyNotFound(HttpResponse *res, RuntimeValue req_val, RuntimeVa
 }
 
 /* Runtime browser (rupa.dom) yang disajikan di /__rupa/dom.js dengan
- * versi hash. Browser boleh meng-cache lama karena URL berubah bila isi
- * berubah. */
+ * versi hash. Isinya diminify sekali saat registrasi supaya dev server dan
+ * build statis (dist/__rupa/dom.js) menyajikan byte yang sama. Browser boleh
+ * meng-cache lama karena URL berubah bila isi berubah. */
 static char *g_runtime_script = NULL;
 static char g_runtime_version[32] = "";
 
 const char *httpRegisterScriptAsset(const char *body) {
   if (!body) body = "";
-  if (g_runtime_script && strcmp(g_runtime_script, body) == 0)
+  char *minified = jsMinify(body);
+  const char *served = minified ? minified : body;
+  if (g_runtime_script && strcmp(g_runtime_script, served) == 0) {
+    free(minified);
     return g_runtime_version;
+  }
   unsigned long long hash = 1469598103934665603ULL;
-  for (const unsigned char *p = (const unsigned char *)body; *p; p++) {
+  for (const unsigned char *p = (const unsigned char *)served; *p; p++) {
     hash ^= (unsigned long long)*p;
     hash *= 1099511628211ULL;
   }
-  char *copy = strdup(body);
+  char *copy = strdup(served);
+  free(minified);
   if (!copy) return g_runtime_version;
   free(g_runtime_script);
   g_runtime_script = copy;
