@@ -244,6 +244,48 @@ static void printBufAppendColor(char **out, size_t *len, size_t *cap, long long 
   printBufAppend(out, len, cap, seq);
 }
 
+/* ==================== Dev request output capture ==================== */
+
+/* Output print()/println() ke stdout selama satu request dev ditampung
+ * sementara supaya access log (yang butuh status/ukuran/durasi) bisa
+ * dicetak lebih dulu, lalu output handler muncul di bawahnya. Thread-local
+ * karena tiap server punya thread request sendiri. */
+static _Thread_local bool printCapActive = false;
+static _Thread_local char *printCapBuf = NULL;
+static _Thread_local size_t printCapLen = 0;
+static _Thread_local size_t printCapCap = 0;
+
+void printCaptureBegin(void) {
+  printCapLen = 0;
+  printCapActive = true;
+}
+
+char *printCaptureEnd(size_t *lenOut) {
+  printCapActive = false;
+  if (lenOut) *lenOut = printCapLen;
+  char *out = printCapBuf;
+  printCapBuf = NULL;
+  printCapLen = 0;
+  printCapCap = 0;
+  return out;
+}
+
+static bool printCaptureWrite(const char *data, size_t n) {
+  if (!printCapActive) return false;
+  if (printCapLen + n + 1 > printCapCap) {
+    size_t next = printCapCap ? printCapCap : 256;
+    while (next < printCapLen + n + 1) next *= 2;
+    char *grown = realloc(printCapBuf, next);
+    if (!grown) return false;
+    printCapBuf = grown;
+    printCapCap = next;
+  }
+  if (n) memcpy(printCapBuf + printCapLen, data, n);
+  printCapLen += n;
+  printCapBuf[printCapLen] = '\0';
+  return true;
+}
+
 /* ==================== Render args print ==================== */
 
 /* Pola 1 & 2 per arg: string lewat interpolasi (bila interp), tipe
@@ -334,7 +376,11 @@ int printRenderArgs(RuntimeValue *args, int argc, RuntimeEnv *env, Error *error,
   if (isColor) printBufAppend(&buf, &len, &cap, "\x1b[0m");
 
   if (buf) {
-    fwrite(buf, 1, len, out);
+    if (out == stdout && printCapActive && printCaptureWrite(buf, len)) {
+      /* Ditampung; flush setelah access log dev dicetak. */
+    } else {
+      fwrite(buf, 1, len, out);
+    }
     free(buf);
   }
   if (out == stderr) fflush(stderr);
@@ -362,8 +408,12 @@ static InterpreterResult builtinPrintln(int argc, RuntimeValue *argv, RuntimeEnv
   bool streamed = false;
   printRenderArgs(argv, argc, env, error, stdout, false, &streamed);
 
-  fputc('\n', out);
-  if (out == stderr) fflush(stderr);
+  if (out == stdout && printCapActive) {
+    if (!printCaptureWrite("\n", 1)) fputc('\n', out);
+  } else {
+    fputc('\n', out);
+    if (out == stderr) fflush(stderr);
+  }
   return resultNormal(valueNull());
 }
 

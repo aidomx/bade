@@ -1418,9 +1418,16 @@ static void *serverThread(void *arg) {
      * The old design waited for a main-thread event loop that blocked inside
      * http.server(), so code after `http.server(...)` (including
      * thread.sleep/http.stop) could never run. */
+    /* Capture output print selama handler dev agar access log dicetak
+     * lebih dulu; captured output ditulis setelah baris log. */
+    bool captureLog = devLog;
+    if (captureLog) printCaptureBegin();
     currentPendingRequest = pr;
     processRequest(pr);
     currentPendingRequest = NULL;
+    char *captured = NULL;
+    size_t capturedLen = 0;
+    if (captureLog) captured = printCaptureEnd(&capturedLen);
 
     pthread_mutex_lock(&pr->mutex);
     pr->response_ready = true;
@@ -1446,6 +1453,14 @@ static void *serverThread(void *arg) {
       httpLogRequest(pr->request, pr->response.status, type,
                      pr->response.body_len,
                      httpElapsedMs(&logStart, &logEnd));
+    }
+    if (captured) {
+      if (capturedLen > 0) {
+        fwrite(captured, 1, capturedLen, stdout);
+        if (captured[capturedLen - 1] != '\n') fputc('\n', stdout);
+        fflush(stdout);
+      }
+      free(captured);
     }
 
     close(client_fd);

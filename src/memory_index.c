@@ -69,6 +69,39 @@ static bool memoryPtrAccess(void *ptr, RuntimeValue idx, bool isWrite, RuntimeVa
 
   char *dest = (char *)ptr + (size_t)i * elemBytes;
   if (isWrite) {
+    /* Tulis balik seluruh elemen struct: lowering IR `arr[i].f = v`
+     * melakukan index_get (view) + member_set + index_set. Sumber view
+     * bertipe sama disalin byte-per-byte (memmove: boleh overlap). */
+    const char *elemType = gcregtype(ptr);
+    if (elemType && analyzerFindStruct(elemType) && val.type == VALUE_PTR && val.as.ptr) {
+      const char *srcType = gcregtype(val.as.ptr);
+      if (srcType && !strcmp(srcType, elemType)) {
+        const char *src = val.as.ptr;
+        size_t n = gcsize(val.as.ptr);
+        int structSize = 0;
+        bool valid = true;
+        if (gcelem(val.as.ptr) == GC_VIEW_MAGIC) {
+          /* View: data struct ada di owner + offset, bukan di header. */
+          size_t owner = 0;
+          size_t voffset = 0;
+          memcpy(&owner, src, sizeof(owner));
+          memcpy(&voffset, src + sizeof(owner), sizeof(voffset));
+          if (!owner) {
+            valid = false; /* view dangling — biar jalur error di bawah */
+          } else {
+            if (analyzerStructSizeOf(elemType, &structSize) && structSize > 0)
+              n = (size_t)structSize;
+            src = (const char *)owner + voffset;
+          }
+        }
+        if (valid) {
+          if (n > elemBytes) n = elemBytes;
+          memmove(dest, src, n);
+          if (out) *out = val;
+          return true;
+        }
+      }
+    }
     /* number 64-bit: elemen number = long long (8 byte). */
     if (elemBytes == sizeof(long long)) {
       if (val.type != VALUE_NUMBER) {
